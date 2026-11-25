@@ -1,0 +1,18 @@
+{
+  "ksqldb_url": "http://localhost:8088",
+  "auto_offset_reset": "earliest",
+  "cache_max_bytes_buffering": 0,
+  "processing_guarantee": "at_least_once",
+  "commit_interval_ms": 50,
+  "raw_topic": "raw_state_events_p0",
+  "out_table": "risk_windows_p0_final_min1",
+  "out_topic": "risk_windows_p0_final_min1",
+  "window_size_sec": 25,
+  "window_advance_sec": 5,
+  "min_events": 1,
+  "drop_output_topic": false,
+  "raw_stream": "raw_state_events_p0",
+  "grace_period_sec": 5,
+  "emit_mode": "FINAL",
+  "drop_table": false
+}
