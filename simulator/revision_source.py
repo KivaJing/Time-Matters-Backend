@@ -8,7 +8,7 @@ import random
 import time
 from collections import defaultdict
 from revision_runtime import (canonical, fingerprint, upstream_scope,
-                              source_prefix_next, progress_marker, write_json_atomic)
+                              source_prefix_next, progress_marker, write_json_atomic, DeltaJournal)
 
 
 def coverage_state(index, step):
@@ -73,6 +73,11 @@ def run_source(make_event, mixed_risk_state, stable_seed):
     report=dict(pass_=False,scope='SINGLE_OWNER_INTERLEAVED_SOURCE',raw=[],markers=[],
                 users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode,source_clock=clock)
     write_json_atomic(report_path,report)
+    journal=DeltaJournal(work,'source',interval_sec=2)
+    def checkpoint(force=False):
+        journal.checkpoint({k:report[k] for k in ('raw','markers')},
+                           {'complete':report['pass_'],'error':report.get('error')},force=force)
+    checkpoint(True)
     p=Producer({'bootstrap.servers':os.environ['BOOTSTRAP'],'acks':'all',
                 'enable.idempotence':True,'message.timeout.ms':12000,'linger.ms':0})
     counts=defaultdict(int); hashes=defaultdict(str); previous=defaultdict(lambda:None)
@@ -110,11 +115,12 @@ def run_source(make_event, mixed_risk_state, stable_seed):
             report['raw'].append({'offset':off,'value':e,'ack_epoch_ms':time.time_ns()//1_000_000})
             if counts[user]%every==0 or step==steps-1: marker(user)
             if step==steps-1: marker(user,True)
-            # Keep partial evidence, including ACKs, if later processing fails.
-            write_json_atomic(report_path,report)
+            # Append only newly ACKed records, not the complete history.
+            checkpoint()
         report['pass_']=True
     except BaseException as e:
         report['error']=repr(e); raise
     finally:
+        checkpoint(True)
         write_json_atomic(report_path,report)
     print('REVISION_SOURCE_COMPLETE',len(report['raw']),len(report['markers']),flush=True)

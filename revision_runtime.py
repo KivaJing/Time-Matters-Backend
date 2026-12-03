@@ -8,6 +8,9 @@ import json
 import math
 import os
 import re
+import sqlite3
+import time
+from contextlib import closing
 import tempfile
 from pathlib import Path
 
@@ -54,9 +57,7 @@ def validate_service_scope(role, env=None):
     if not work.is_dir() or work.name != tag:
         raise ValueError('Invalid revision working directory')
     if role == 'scheduler':
-        if Path(env.get('P2_REPLAY_ALLOWLIST', '')).resolve() != work / 'allow.json':
-            raise ValueError('Unsafe admission registry location')
-        read_registry(work / 'allow.json')
+        read_registry(registry_path_for_scope(work,env.get('P2_REPLAY_ALLOWLIST','')))
         if env.get('ENABLE_DROPPED_TOPIC', '').lower() != 'true':
             raise ValueError('Structured drop topic must be enabled')
     if role == 'intervention' and Path(env.get('STATE_FILE', '')).resolve() != work / 'state.json':
@@ -64,14 +65,70 @@ def validate_service_scope(role, env=None):
     return tag
 
 
-def read_registry(path):
-    with open(path, encoding='utf-8') as f:
-        registry = json.load(f)
-    if not isinstance(registry, dict) or any(
-            not isinstance(k, str) or not k or not isinstance(v, str)
-            or not re.fullmatch(r'[a-f0-9]{64}', v) for k, v in registry.items()):
+def registry_path_for_scope(work,path):
+    work=Path(work).resolve(); path=Path(path).resolve()
+    if path not in (work/'allow.json',work/'allow.sqlite3'):
+        raise ValueError('Unsafe admission registry location')
+    return path
+
+
+def _db_read(path):
+    return sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=5)
+
+
+def _validate_registry(registry):
+    if not isinstance(registry,dict) or any(not isinstance(k,str) or not k or not isinstance(v,str) or not re.fullmatch(r'[a-f0-9]{64}',v) for k,v in registry.items()):
         raise ValueError('Malformed trusted registry')
     return registry
+
+
+def read_registry(path):
+    path=Path(path)
+    if path.suffix=='.sqlite3':
+        with closing(_db_read(path)) as db:
+            return _validate_registry(dict(db.execute('SELECT semantic_id, fingerprint FROM authorized')))
+    with open(path, encoding='utf-8') as f:
+        registry = json.load(f)
+    return _validate_registry(registry)
+
+
+class RegistryLookup:
+    """Mapping-like point lookup; JSON remains supported for historical replay."""
+    def __init__(self,path):self.path=Path(path)
+    def get(self,eid):
+        if self.path.suffix!='.sqlite3':return read_registry(self.path).get(eid)
+        with closing(_db_read(self.path)) as db:
+            row=db.execute('SELECT fingerprint FROM authorized WHERE semantic_id=?',(eid,)).fetchone()
+        if row is None:return None
+        return _validate_registry({eid:row[0]})[eid]
+
+
+def _registry_entries(events):
+    result={}
+    for event in events:
+        if not isinstance(event,dict) or any(not isinstance(event.get(k),str) or not event[k] for k in LINEAGE):
+            raise ValueError('Missing lineage in registry input')
+        if event.get('semantic_status')!='CONFIRMED' or event.get('scheduler_eligible') is not True:
+            raise ValueError('Unconfirmed registry input')
+        eid,fp=event['semantic_event_id'],fingerprint(event)
+        if eid in result and result[eid]!=fp:raise ValueError('Conflicting semantic fingerprint: '+eid)
+        result[eid]=fp
+    return result
+
+
+def _register_sqlite(path,entries):
+    # Single trusted writer; one transaction per call; never replace an ID.
+    # SQLite durability does not make the subsequent Kafka publication atomic.
+    if not path.exists():
+        fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
+    with closing(sqlite3.connect(path,timeout=5)) as db, db:
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS authorized (semantic_id TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL) WITHOUT ROWID')
+        for eid,fp in entries.items():
+            old=db.execute('SELECT fingerprint FROM authorized WHERE semantic_id=?',(eid,)).fetchone()
+            if old is not None and old[0]!=fp:raise ValueError('Conflicting semantic fingerprint: '+eid)
+            if old is None:db.execute('INSERT INTO authorized VALUES (?,?)',(eid,fp))
 
 
 def admission_error(event, registry, seen):
@@ -95,17 +152,12 @@ def register_events(path, events):
     Single writer, no concurrent writers or restart recovery guarantee.
     """
     path = Path(path)
+    entries=_registry_entries(events)
+    if path.suffix=='.sqlite3':return _register_sqlite(path,entries)
     registry = read_registry(path) if path.exists() else {}
-    for event in events:
-        if not isinstance(event, dict) or any(not isinstance(event.get(k), str)
-                                              or not event[k] for k in LINEAGE):
-            raise ValueError('Missing lineage in registry input')
-        if event.get('semantic_status') != 'CONFIRMED' or event.get('scheduler_eligible') is not True:
-            raise ValueError('Unconfirmed registry input')
-        eid, fp = event['semantic_event_id'], fingerprint(event)
-        if eid in registry and registry[eid] != fp:
-            raise ValueError('Conflicting semantic fingerprint: ' + eid)
-        registry[eid] = fp
+    for eid,fp in entries.items():
+        if eid in registry and registry[eid]!=fp:raise ValueError('Conflicting semantic fingerprint: '+eid)
+        registry[eid]=fp
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
@@ -206,3 +258,49 @@ def write_json_atomic(path, data):
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_bytes(canonical(data))
     tmp.replace(path)
+
+
+
+class DeltaJournal:
+    """Linear-size evidence journal + small atomic status checkpoint.
+
+    Only new list entries are serialized per checkpoint. Final full JSON reports
+    are still written by each service for compatibility. Not a recovery/outbox
+    protocol: a hard kill can lose unflushed local evidence; fail the run.
+    """
+    def __init__(self,work,name,interval_sec=2):
+        if interval_sec<=0:raise ValueError('Invalid checkpoint interval')
+        self.path=Path(work)/(name+'_records.jsonl')
+        self.status_path=Path(work)/(name+'_status.json')
+        with self.path.open('xb'):pass
+        self.interval_sec=interval_sec;self.cursor={};self.last=None
+
+    def checkpoint(self,streams,status,force=False):
+        now=time.monotonic()
+        if not force and self.last is not None and now-self.last<self.interval_sec:return False
+        counts={k:len(v) for k,v in streams.items()}
+        if set(self.cursor)-set(counts) or any(counts[k]<n for k,n in self.cursor.items()):
+            raise ValueError('Evidence streams must be append-only')
+        with self.path.open('ab') as f:
+            for k,rows in streams.items():
+                for i in range(self.cursor.get(k,0),len(rows)):
+                    f.write(canonical({'stream':k,'index':i,'record':rows[i]})+b'\n')
+            f.flush();os.fsync(f.fileno())
+        self.cursor=counts
+        write_json_atomic(self.status_path,{**status,'journal_counts':counts,'checkpoint_epoch_ms':time.time_ns()//1000000})
+        self.last=now;return True
+
+
+
+def verify_delta_journal(path,streams):
+    """Reconcile every journal entry against its final ordered stream."""
+    positions={k:0 for k in streams}
+    with open(path,'rb') as f:
+        for line in f:
+            v=json.loads(line);k=v['stream']
+            if k not in positions or v['index']!=positions[k] or positions[k]>=len(streams[k]):
+                raise ValueError('Journal index discontinuity')
+            if v['record']!=streams[k][positions[k]]:raise ValueError('Journal value mismatch')
+            positions[k]+=1
+    if positions!={k:len(v) for k,v in streams.items()}:raise ValueError('Incomplete evidence journal')
+    return positions

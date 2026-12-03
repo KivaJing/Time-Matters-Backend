@@ -15,10 +15,13 @@ import uuid
 
 ROOT=Path(__file__).resolve().parents[1]
 RUNNER=ROOT/'experiments/revision_integrated_run.py'
+from revision_integrated_run import MAX_USERS, MAX_STEPS, MAX_RAW
 
 
 def profiles(suite):
     base=['--rate-mode','token_bucket','--full-rate','3','--fast-rate','4','--denial','drop']
+    if suite=='scaling':
+        return {'hybrid_dynamic':base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2']}
     if suite=='core':
         return {name:base+['--policy',policy,'--routing',route] for name,policy,route in (
             ('fifo_fixed','fifo','fixed'),('severity_fixed','severity_priority','fixed'),
@@ -36,15 +39,20 @@ def profiles(suite):
 
 def plan(a):
     arms=profiles(a.suite); result=[]
+    loads=getattr(a,'loads',None) or ([10,50,100,200] if a.suite=='scaling' else [a.users])
+    publication=getattr(a,'publication_policy',None) or ('state_change_ttl' if a.suite=='scaling' else 'all_matched_windows')
     for seed in a.seeds:
-        order=list(arms);random.Random(seed).shuffle(order)
-        for name in order:
-            args=[sys.executable,str(RUNNER),'--execute','--evaluation','--source-clock','planned','--publication-policy','all_matched_windows',
-                  '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',a.mode,'--users',str(a.users),'--steps',str(a.steps),
-                  '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout)]
-            if a.synchronized:args+=['--synchronized']
-            args+=arms[name]
-            result.append({'seed':seed,'profile':name,'command':args})
+        for users in loads:
+            order=list(arms);random.Random(seed).shuffle(order)
+            for name in order:
+                args=[sys.executable,str(RUNNER),'--execute','--evaluation','--source-clock','planned','--publication-policy',publication,
+                      '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',a.mode,'--users',str(users),'--steps',str(a.steps),
+                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
+                      '--docker-project',getattr(a,'docker_project','kafka-cep-prototype'),'--resource-interval',str(getattr(a,'resource_interval',5))]
+                if getattr(a,'skip_external_resources',False):args+=['--skip-external-resources']
+                if a.synchronized:args+=['--synchronized']
+                args+=arms[name]
+                result.append({'seed':seed,'users':users,'profile':name,'command':args})
     return result
 
 
@@ -52,7 +60,7 @@ def flatten(report,profile,seed):
     m=report['evaluation_metrics'];h=m['high_or_very_high'];medium=m['by_severity'].get('MEDIUM',{});n=len(report['input']);out=report['final_outcomes'];e=m['risk_episodes']
     online=m['by_confirmation_trigger'].get('ONLINE_PROGRESS',{})
     def p95(metric):return online.get(metric,{}).get('p95')
-    return dict(seed=seed,profile=profile,run_id=report['run_id'],semantic=n,backend=out.get('BACKEND_ACTION_COMPLETED',0),coalesced=out.get('COALESCED',0),
+    return dict(seed=seed,profile=profile,run_id=report['run_id'],users=report['workload']['users'],steps=report['workload']['steps'],interval_sec=report['workload']['interval'],semantic=n,backend=out.get('BACKEND_ACTION_COMPLETED',0),coalesced=out.get('COALESCED',0),
                 dropped=out.get('DROPPED',0),reasoner_terminated=n-sum(out.get(k,0) for k in ('BACKEND_ACTION_COMPLETED','COALESCED','DROPPED','REJECTED')),
                 high_offered=h.get('input',0),high_backend=h.get('BACKEND_ACTION_COMPLETED',0),high_coping=h.get('coping_message',0),high_dropped=h.get('DROPPED',0),high_coalesced=h.get('COALESCED',0),
                 medium_offered=medium.get('input',0),medium_backend=medium.get('BACKEND_ACTION_COMPLETED',0),medium_coping=medium.get('coping_message',0),medium_dropped=medium.get('DROPPED',0),medium_coalesced=medium.get('COALESCED',0),
@@ -60,12 +68,17 @@ def flatten(report,profile,seed):
                 online_completed_sent_to_backend_p95_ms=p95('source_sent_to_backend_ms'),online_sent_to_confirmation_p95_ms=p95('source_sent_to_confirmation_ms'),
                 online_scheduler_queue_wait_p95_ms=p95('scheduler_queue_wait_ms'),route_changes=m['route_changes'].get('changed',0),fallback_dispatch=m['route_changes'].get('fallback_dispatch',0),
                 llm_completed=report['reasoner_outcomes'].get('REASONING_COMPLETED',0),llm_fallback=report['reasoner_outcomes'].get('REASONING_FALLBACK',0),
-                raw_schema_valid=report['raw_model_schema_valid_count'],model_outputs=report['model_output_count'],backend_per_active_sec=m['backend_actions_per_active_sec'])
+                raw_schema_valid=report['raw_model_schema_valid_count'],model_outputs=report['model_output_count'],backend_per_active_sec=m['backend_actions_per_active_sec'],
+                nominal_raw_per_sec=m.get('nominal_offered_raw_per_sec'),achieved_raw_ack_per_sec=m.get('source_raw_ack_rate_per_sec'),
+                source_emission_lateness_p95_ms=m['source_emission_lateness_ms']['p95'],
+                marker_ack_to_verified_p95_ms=m.get('online_progress_ack_to_verified_ms',{}).get('p95'),observed_drain_ms=m.get('observed_drain_ms'),
+                external_resource_coverage=report.get('external_resources',{}).get('all_targets_sampled',False),
+                external_sample_count=report.get('external_resources',{}).get('sample_count',0))
 
 
 def run(a,items):
     work=ROOT/'runs'/('matrix_'+uuid.uuid4().hex[:12]);work.mkdir(parents=True)
-    path=work/'matrix.json';summary={'pass':False,'suite':a.suite,'scope':'MATCHED_LOGICAL_INPUT_FULL_PIPELINE_NOT_IDENTICAL_REAL_ARRIVAL_TIMES','arguments':vars(a),
+    path=work/'matrix.json';summary={'pass':False,'suite':a.suite,'scope':'LOAD_STRATIFIED_FULL_PIPELINE' if a.suite=='scaling' else 'MATCHED_LOGICAL_INPUT_FULL_PIPELINE_NOT_IDENTICAL_REAL_ARRIVAL_TIMES','arguments':vars(a),
                       'matrix_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'plan':items,'runs':[],'rows':[],'matched_signatures':{}}
     def save():
         tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(summary,indent=2,allow_nan=False));tmp.replace(path)
@@ -102,7 +115,7 @@ def run(a,items):
             entry['source_hashes']=r['source_hashes']
             if summary.get('source_hashes') and summary['source_hashes']!=r['source_hashes']:raise RuntimeError('Code changed between arms')
             summary['source_hashes']=r['source_hashes']
-            signature=r['evaluation_metrics']['matched_signatures'];seed=str(item['seed'])
+            signature=r['evaluation_metrics']['matched_signatures'];seed=str(item['seed'])+':'+str(item['users'])
             if not signature:raise RuntimeError('No logical pairing signature')
             prior=summary['matched_signatures'].setdefault(seed,signature)
             entry['matched_signatures']=signature
@@ -118,15 +131,20 @@ def run(a,items):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes'),default='core')
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling'),default='core')
+    p.add_argument('--loads',type=int,nargs='+');p.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'));
+    p.add_argument('--docker-project',default='kafka-cep-prototype');p.add_argument('--resource-interval',type=float,default=5);p.add_argument('--skip-external-resources',action='store_true');
     p.add_argument('--seeds',type=int,nargs='+',default=[42]);p.add_argument('--users',type=int,default=18);p.add_argument('--steps',type=int,default=12)
     p.add_argument('--interval',type=float,default=5);p.add_argument('--jitter',type=float,default=.1);p.add_argument('--synchronized',action='store_true')
     p.add_argument('--mode',choices=('coverage','mixed_risk'),default='coverage');p.add_argument('--warmup',type=int,default=1);p.add_argument('--timeout',type=int,default=120)
     p.add_argument('--bootstrap',default='localhost:9092');p.add_argument('--ksql-url',default='http://localhost:8088');a=p.parse_args()
     if not __debug__:p.error('Run without -O')
-    if len(set(a.seeds))!=len(a.seeds) or not 1<=a.users<=20 or (a.mode=='coverage' and a.users%9):p.error('Invalid unique seeds or bounded user count')
-    if not 12<=a.steps<=60 or a.interval<1 or not 0<=a.jitter<a.interval/2 or not 0<=a.warmup<=3 or a.timeout<15:p.error('Invalid workload or warm-up')
-    items=plan(a);print('MATRIX_PLAN',json.dumps([{'seed':x['seed'],'profile':x['profile']} for x in items]),flush=True)
+    loads=getattr(a,'loads',None) or ([10,50,100,200] if a.suite=='scaling' else [a.users])
+    if len(set(a.seeds))!=len(a.seeds) or len(set(loads))!=len(loads) or any(not 1<=n<=MAX_USERS or n*a.steps>MAX_RAW or (a.mode=='coverage' and n%9) for n in loads):p.error('Invalid unique seeds or bounded user count')
+    if a.suite!='scaling' and a.publication_policy=='state_change_ttl':p.error('Matched policy arms require all_matched_windows: wall-time TTL makes offered semantic counts runtime-dependent')
+    if not 2<=a.resource_interval<=60:p.error('Invalid resource interval')
+    if not 12<=a.steps<=MAX_STEPS or a.interval<1 or not 0<=a.jitter<a.interval/2 or not 0<=a.warmup<=3 or a.timeout<15:p.error('Invalid workload or warm-up')
+    items=plan(a);print('MATRIX_PLAN',json.dumps([{'seed':x['seed'],'users':x['users'],'profile':x['profile']} for x in items]),flush=True)
     if a.execute:run(a,items)
 
 if __name__=='__main__':main()

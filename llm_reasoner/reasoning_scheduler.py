@@ -12,7 +12,7 @@ from kafka.structs import TopicPartition, OffsetAndMetadata
 from kafka.errors import NoBrokersAvailable
 
 
-from revision_runtime import LINEAGE, admission_error, audit_id, read_registry, validate_service_scope
+from revision_runtime import LINEAGE, admission_error, audit_id, RegistryLookup, validate_service_scope
 from llm_reasoner.scheduler_policy import Policy, TokenBucket, budget
 
 POLICY = Policy.from_env(os.environ)
@@ -777,6 +777,7 @@ def flush_ready_coalesced(
 
 def main():
     validate_service_scope("scheduler")
+    registry=RegistryLookup(os.environ["P2_REPLAY_ALLOWLIST"])
     if DISABLE_LOAD_CONTROL and POLICY.rate_mode!='rolling':
         raise ValueError('Uncontrolled mode is incompatible with token bucket')
     SEEN.clear()
@@ -897,7 +898,7 @@ def main():
                     }
 
                     eid = semantic_event.get('semantic_event_id')
-                    error = admission_error(semantic_event, read_registry(os.environ['P2_REPLAY_ALLOWLIST']), SEEN)
+                    error = admission_error(semantic_event, registry, SEEN)
                     if error:
                         audit(producer, entry, 'REJECTED', reason=error)
                         tracker.mark_done(topic, partition, msg.offset)

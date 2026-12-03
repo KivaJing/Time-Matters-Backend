@@ -95,3 +95,34 @@ def compare_windows(expected, actual, atol=1e-6):
                 if len(problems) >= 40:
                     return problems
     return problems
+
+
+def membership_keys(row, size_ms, advance_ms):
+    """Window membership for one raw observation, independent of CEP output."""
+    ts=row['timestamp']; anchor=ts//advance_ms*advance_ms
+    for n in range(math.ceil(size_ms/advance_ms)):
+        start=anchor-n*advance_ms; end=start+size_ms
+        if start<=ts<end:
+            yield (row['run_id'],row['user_id'],start,end)
+
+
+def aggregate_members(key, items):
+    """Fold only one newly closable window. Preserve source-offset ordering.
+
+    expected_windows() remains the full-history reference used at terminal audit.
+    Items are collected in verified single-partition offset order by the engine.
+    """
+    if not items: raise ValueError('Empty window membership')
+    if any((p,o)>=(q,j) for (p,o,_),(q,j,_) in zip(items,items[1:])):
+        raise ValueError('Window membership order violation')
+    events=[x[2] for x in items]
+    if any((x['run_id'],x['user_id'])!=key[:2] or not key[2]<=x['timestamp']<key[3] for x in events):
+        raise ValueError('Window membership mismatch')
+    r=dict(run_id=key[0],user_id=key[1],window_start_ms=key[2],window_end_ms=key[3],
+           event_count=len(events),last_event_ts_ms=max(x['timestamp'] for x in events),
+           last_sent_at_ms=max(x['sent_at_ms'] for x in events))
+    for name in NUMERIC_FIELDS:r[name+'_avg']=sum(float(x[name]) for x in events)/len(events)
+    for name,op in (('motivation',min),('self_efficacy',min),('craving',max),('stress',max)):
+        r[name+('_min' if op is min else '_max')]=op(int(x[name]) for x in events)
+    for name in LATEST_FIELDS:r['latest_'+name]=events[-1].get(name)
+    return r

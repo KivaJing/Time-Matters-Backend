@@ -9,8 +9,8 @@ import os
 from collections import defaultdict, deque, Counter
 from pathlib import Path
 from revision_runtime import (fingerprint, canonical, source_prefix_next, upstream_scope,
-                              register_events, write_json_atomic)
-from .window_contract import expected_windows, compare_windows, parse_message, LATEST_FIELDS
+                              register_events, write_json_atomic, registry_path_for_scope, DeltaJournal)
+from .window_contract import membership_keys, aggregate_members, compare_windows, parse_message, LATEST_FIELDS
 from .state_store import ConfirmedStateStore
 from .rules import evaluate_rules
 
@@ -27,6 +27,8 @@ class ConfirmedPipeline:
         self.markers=[]; self.pending=defaultdict(deque); self.verified={}; self.latest=defaultdict(dict)
         self.changes=[]; self.closed=defaultdict(dict); self.states={}; self.ledger=[]; self.fences=[]; self.generated=[]
         self.wait_reasons={}; self.closed_identical_updates=0
+        self.members=defaultdict(dict); self.prefix_max=defaultdict(list)
+        self.aggregate_folds=0; self.confirmed_memberships=0
 
     def _identity(self, e):
         if e['run_id']!=self.tag or e['user_id'] not in self.users:
@@ -47,7 +49,11 @@ class ConfirmedPipeline:
         prev=self.verified.get(u)
         if prev and (prev['terminal'] or ts<=prev['safe_time_ms']): raise ValueError('Raw violates previously verified fence')
         h=source_prefix_next(self.hashes[u][-1] if rows else '',offset,key,value)
-        self.hashes[u].append(h); rows.append((0,offset,e)); self.ids.add(e['event_id'])
+        self.hashes[u].append(h); item=(0,offset,e); rows.append(item); self.ids.add(e['event_id'])
+        maxima=self.prefix_max[u]; maxima.append(max(ts,maxima[-1]) if maxima else ts)
+        for k in membership_keys(e,self.size,self.advance):
+            if k in self.closed[u]: raise ValueError('Raw changes a closed window')
+            self.members[u].setdefault(k,[]).append(item)
         self.raw_records.append({'offset':offset,'key':key.decode(),'value':e,'prefix_sha256':h})
 
     def on_marker(self, partition, offset, key, value):
@@ -80,7 +86,7 @@ class ConfirmedPipeline:
         elif u in self.verified and self.verified[u]['safe_time_ms']>k[3]+self.grace:
             raise ValueError('Unexpected new window behind confirmed fence')
         self.changes.append({'offset':offset,'value':e})
-        self.latest[u][k]=e
+        if k not in self.closed[u]: self.latest[u][k]=e
 
     def advance_ready(self, publish, now_ms):
         """One group's lag never blocks another group. publish() must ACK or raise."""
@@ -91,27 +97,34 @@ class ConfirmedPipeline:
                 if len(rows)<count:
                     self.wait_reasons[u]='WAITING_FOR_RAW_PREFIX'; break
                 if self.hashes[u][count-1]!=m['prefix_sha256']: raise ValueError('Source prefix checksum mismatch')
-                prefix=rows[:count]; later=rows[count:]; safe=m['safe_time_ms']; max_ts=max(x[2]['timestamp'] for x in prefix)
+                later=rows[count:]; safe=m['safe_time_ms']; max_ts=self.prefix_max[u][count-1]
                 if m['terminal']:
                     if later or safe<=max_ts+self.size+self.grace: raise ValueError('Invalid terminal fence')
                 elif safe!=max_ts or any(x[2]['timestamp']<=safe for x in later):
                     raise ValueError('Source progress promise violated')
                 prev=self.verified.get(u)
-                if prev and any(x[2]['timestamp']<=prev['safe_time_ms'] for x in prefix[prev['count']:]):
+                if prev and any(x[2]['timestamp']<=prev['safe_time_ms'] for x in rows[prev['count']:count]):
                     raise ValueError('New raw prefix violates earlier fence')
-                expected={k:v for k,v in expected_windows(prefix,self.size,self.advance).items() if safe>k[3]+self.grace}
+                # Earlier closed windows are immutable: on_raw/on_change reject
+                # changes behind the last verified fence. The source promise
+                # also proves that rows beyond this prefix cannot be members of
+                # a window with end+grace < safe. Retain the full raw/changelog
+                # history for the independent terminal audit, not for each fold.
+                closing={k:members for k,members in self.members[u].items() if safe>k[3]+self.grace}
+                if any(x[2]['source_seq']>=count for members in closing.values() for x in members):
+                    raise ValueError('Window contains observations beyond verified prefix')
+                expected={k:aggregate_members(k,members) for k,members in closing.items()}
+                self.aggregate_folds+=len(expected)
                 actual={k:v for k,v in self.latest[u].items() if safe>k[3]+self.grace}
                 problems=compare_windows(expected,actual)
                 if problems:
                     self.wait_reasons[u]={'marker_id':m['marker_id'],'mismatches':problems[:8]}; break
                 prior=self.closed[u]
-                if not set(prior)<=set(expected) or compare_windows(prior,{k:expected[k] for k in prior}):
-                    raise ValueError('Previously confirmed window changed')
-                new=sorted(set(expected)-set(prior)); t=now_ms(); self.wait_reasons.pop(u,None)
+                new=sorted(expected); t=now_ms(); self.wait_reasons.pop(u,None)
                 # Store and evaluate only verified latest aggregate snapshots, in event-time order.
                 state=self.states.setdefault(u,ConfirmedStateStore(self.config,self.tag,u,self.advance))
                 for k in new:
-                    row=dict(actual[k]); members=[x for x in prefix if k[2]<=x[2]['timestamp']<k[3]]
+                    row=dict(actual[k]); members=closing[k]
                     context=max(members,key=lambda x:(x[2]['timestamp'],x[1])); latest=context[2]
                     changes={f:{'offset_order':row['latest_'+f],'event_time':latest[f]}
                              for f in LATEST_FIELDS if row['latest_'+f]!=latest[f]}
@@ -150,6 +163,9 @@ class ConfirmedPipeline:
                             state.update_selected_state(self.tag,u,result['semantic_type'],result['severity'])
                             prior[k]=dict(expected[k]); continue
                     self.ledger.append(ledger); prior[k]=dict(expected[k])
+                for k in new:
+                    self.confirmed_memberships+=len(self.members[u].pop(k))
+                    del self.latest[u][k]
                 self.pending[u].popleft(); self.verified[u]=m
                 self.fences.append({'user_id':u,'marker_id':m['marker_id'],'count':count,'terminal':m['terminal'],
                                     'safe_time_ms':safe,'verified_at_ms':t,'new_closed_windows':len(new),
@@ -160,12 +176,24 @@ class ConfirmedPipeline:
     def complete(self):
         return all(u in self.verified and self.verified[u]['terminal'] and not self.pending[u] for u in self.users)
 
+    def journal_streams(self):
+        return dict(raw=self.raw_records,markers=self.markers,changes=self.changes,
+                    fences=self.fences,window_ledger=self.ledger,generated=self.generated)
+
+    def status(self):
+        return dict(complete=self.complete(),counts={k:len(v) for k,v in self.journal_streams().items()},
+                    pending_markers=sum(len(q) for q in self.pending.values()),
+                    open_windows=sum(len(v) for v in self.members.values()),
+                    wait_reasons=self.wait_reasons)
+
     def report(self):
         return dict(scope='LIVE_INTERLEAVED_SINGLE_SOURCE_PARTITION',complete=self.complete(),
                     config_sha256=self.config_hash,publication_policy=self.publication_policy,
                     raw=self.raw_records,markers=self.markers,changes=self.changes,fences=self.fences,
                     window_ledger=self.ledger,generated=self.generated,wait_reasons=self.wait_reasons,
                     identical_post_close_updates=self.closed_identical_updates,
+                    window_verification=dict(method='incremental_open_memberships_v1',aggregate_folds=self.aggregate_folds,
+                        confirmed_memberships=self.confirmed_memberships,open_windows=sum(len(v) for v in self.members.values())),
                     pending_markers={u:len(q) for u,q in self.pending.items()},
                     window_outcomes=dict(Counter(r['outcome'] for r in self.ledger)),
                     dominant_counts=dict(Counter(r['dominant_rule'] for r in self.ledger if r['dominant_rule'])),
@@ -180,6 +208,9 @@ def run_service(build_semantic):
     config['confirmed_pipeline']['publication_policy']=os.environ.get('REVISION_PUBLICATION_POLICY',config['confirmed_pipeline']['publication_policy'])
     engine=ConfirmedPipeline(tag,users,config,build_semantic)
     write_json_atomic(report_path,engine.report())
+    journal=DeltaJournal(work,'upstream',interval_sec=2)
+    journal.checkpoint(engine.journal_streams(),engine.status(),force=True)
+    registry_path=registry_path_for_scope(work,os.environ.get('P2_REPLAY_ALLOWLIST',str(work/'allow.json')))
     c=KafkaConsumer(bootstrap_servers=os.environ['BOOTSTRAP'],group_id=None,enable_auto_commit=False,auto_offset_reset='earliest')
     p=KafkaProducer(bootstrap_servers=os.environ['BOOTSTRAP'],acks='all',retries=3)
     tps=[TopicPartition(topics[k],0) for k in ('raw','progress','changes')]
@@ -189,7 +220,7 @@ def run_service(build_semantic):
     if any(c.partitions_for_topic(tp.topic)!={0} for tp in tps): raise ValueError('Unsupported upstream partition count')
     handlers={topics['raw']:engine.on_raw,topics['progress']:engine.on_marker,topics['changes']:engine.on_change}
     def publish(e):
-        register_events(work/'allow.json',[e]); ack=p.send(topics['input'],key=e['user_id'].encode(),value=canonical(e),partition=0).get(timeout=10)
+        register_events(registry_path,[e]); ack=p.send(topics['input'],key=e['user_id'].encode(),value=canonical(e),partition=0).get(timeout=10)
         if ack.partition!=0 or ack.offset!=len(engine.generated): raise ValueError('Unexpected semantic ACK offset')
         return {'offset':ack.offset,'partition':ack.partition,'ack_epoch_ms':time.time_ns()//1_000_000}
     print('REVISION_UPSTREAM_READY',flush=True)
@@ -203,13 +234,15 @@ def run_service(build_semantic):
                 for msg in batch.get(tp,[]):
                     handlers[tp.topic](msg.partition,msg.offset,msg.key,msg.value); count+=1
             n=engine.advance_ready(publish,lambda:time.time_ns()//1_000_000)
-            if count or n: write_json_atomic(report_path,engine.report())
-            if engine.complete() and not reported:
+            completed=engine.complete() and not reported
+            journal.checkpoint(engine.journal_streams(),engine.status(),force=completed)
+            if completed:
                 print('REVISION_UPSTREAM_COMPLETE',len(engine.ledger),len(engine.generated),flush=True); reported=True
     except KeyboardInterrupt:
         pass
     except BaseException as e:
         error=repr(e); raise
     finally:
+        journal.checkpoint(engine.journal_streams(),{**engine.status(),'error':error},force=True)
         r=engine.report(); r['error']=error; write_json_atomic(report_path,r)
         c.close(); p.close()

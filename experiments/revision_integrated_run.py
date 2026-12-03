@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """One actual raw-to-backend run, fresh Kafka topics, tracked service modules.
-Small correctness/coverage workload, NOT a capacity or clinical experiment.
+Bounded single-partition research runner; capacity must be measured, not inferred from bounds.
 """
 import argparse
 import hashlib
@@ -17,14 +17,15 @@ from collections import Counter, defaultdict
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from revision_runtime import register_events, write_json_atomic, read_registry, fingerprint
+from revision_runtime import register_events, write_json_atomic, read_registry, fingerprint, DeltaJournal, verify_delta_journal
 from ksqldb.deploy_ksql import build_revision_sql, deploy_revision, http_post_json
 from revision_downstream_smoke import PATHS as DOWN_PATHS, MODULES as DOWN_MODULES, reconcile
 from simulator.revision_source import schedule
 from rule_engine.window_contract import expected_windows, compare_windows
 from revision_broker_readback import make_reader, broker_bounds
 from llm_reasoner.scheduler_policy import Policy, POLICIES, ROUTING_MODES, RATE_MODES, DENIAL_MODES
-from revision_eval_metrics import metrics, sample_processes, first_seen_comparison
+from revision_eval_metrics import metrics, sample_processes, first_seen_comparison, distribution
+from revision_resources import ResourceMonitor
 
 PATHS={**DOWN_PATHS,'upstream':'rule_engine/rule_engine.py','source':'simulator/event_generator.py'}
 MODULES={**DOWN_MODULES,'upstream':'rule_engine.rule_engine','source':'simulator.event_generator'}
@@ -32,7 +33,10 @@ SUPPORT=['revision_runtime.py','rule_engine/confirmed_pipeline.py','rule_engine/
          'rule_engine/state_store.py','rule_engine/rules.py','rule_engine/config.json',
          'simulator/revision_source.py','ksqldb/deploy_ksql.py','ksqldb/ksql_config.json',
          'experiments/revision_integrated_run.py','experiments/revision_downstream_smoke.py',
-         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','llm_reasoner/scheduler_policy.py']
+         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','llm_reasoner/scheduler_policy.py','experiments/revision_resources.py']
+MAX_USERS=400
+MAX_STEPS=120
+MAX_RAW=24000
 MODEL_SPEC={'fast':('http://localhost:11435','granite3-moe:1b','d84e1e38ee39effcc54c07565057c041992325c1aca40afe5e503d3c6d1370fb'),
             'full':('http://localhost:11434','llama3.2:3b','a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72')}
 
@@ -42,11 +46,11 @@ def configs(a,tag,work,topics):
     base=dict(BOOTSTRAP=a.bootstrap,REVISION_RUN_TAG=tag,REVISION_WORK_DIR=str(work),PYTHONUNBUFFERED='1',PYTHONOPTIMIZE='0',
               P2_DOWNSTREAM_AUDIT=topics['downstream'])
     c={
-      'scheduler':dict(IN_TOPIC=topics['input'],OUT_REQUEST_TOPIC=topics['full'],OUT_FAST_REQUEST_TOPIC=topics['fast'],OUT_REASONING_TOPIC=topics['reasoning'],OUT_DROPPED_TOPIC=topics['dropped'],P2_AUDIT_TOPIC=topics['audit'],P2_REPLAY_ALLOWLIST=str(work/'allow.json'),SCHEDULER_VERSION='v4_scored',MAX_LLM_REQUESTS_PER_SEC='3',MAX_FAST_LLM_REQUESTS_PER_SEC='4',MAX_PENDING='256',MAX_PENDING_PER_USER='5',COALESCE_SEC='0.1',USER_COOLDOWN_SEC='1',DROP_LOW_ALWAYS='true',DROP_MEDIUM_WHEN_PENDING_GE='64',ENABLE_PRIORITY_FILTER='true',ENABLE_USER_COOLDOWN='true',ENABLE_DROPPED_TOPIC='true',DISABLE_LOAD_CONTROL='false',FORCE_ROUTE='',REVISION_REQUIRE_EMPTY_START='1'),
+      'scheduler':dict(IN_TOPIC=topics['input'],OUT_REQUEST_TOPIC=topics['full'],OUT_FAST_REQUEST_TOPIC=topics['fast'],OUT_REASONING_TOPIC=topics['reasoning'],OUT_DROPPED_TOPIC=topics['dropped'],P2_AUDIT_TOPIC=topics['audit'],P2_REPLAY_ALLOWLIST=str(work/'allow.sqlite3'),SCHEDULER_VERSION='v4_scored',MAX_LLM_REQUESTS_PER_SEC='3',MAX_FAST_LLM_REQUESTS_PER_SEC='4',MAX_PENDING='256',MAX_PENDING_PER_USER='5',COALESCE_SEC='0.1',USER_COOLDOWN_SEC='1',DROP_LOW_ALWAYS='true',DROP_MEDIUM_WHEN_PENDING_GE='64',ENABLE_PRIORITY_FILTER='true',ENABLE_USER_COOLDOWN='true',ENABLE_DROPPED_TOPIC='true',DISABLE_LOAD_CONTROL='false',FORCE_ROUTE='',REVISION_REQUIRE_EMPTY_START='1'),
       'fast':dict(IN_TOPIC=topics['fast'],OUT_TOPIC=topics['reasoning'],MODEL=MODEL_SPEC['fast'][1],OLLAMA_URL=MODEL_SPEC['fast'][0]+'/api/generate',OLLAMA_TAGS_URL=MODEL_SPEC['fast'][0]+'/api/tags',MAX_WORKERS='3',MAX_INFLIGHT='6',MAX_REQUEST_AGE_MS='4000',CONNECT_TIMEOUT_SEC='1',READ_TIMEOUT_SEC='8',TIMEOUT_SEC='8',OLLAMA_NUM_CTX='256',OLLAMA_NUM_PREDICT='32',OLLAMA_TEMPERATURE='0.0',OLLAMA_KEEP_ALIVE='10m',PROMPT_VERSION='fast-v1-minimal',SCHEMA_VERSION='v2',OLLAMA_WAIT_RETRIES='30',OLLAMA_WAIT_SEC='2'),
       'full':dict(IN_TOPIC=topics['full'],OUT_TOPIC=topics['reasoning'],MODEL=MODEL_SPEC['full'][1],OLLAMA_URL=MODEL_SPEC['full'][0]+'/api/chat',OLLAMA_TAGS_URL=MODEL_SPEC['full'][0]+'/api/tags',MAX_WORKERS='2',MAX_INFLIGHT='4',MAX_REQUEST_AGE_MS='5000',CONNECT_TIMEOUT_SEC='2',READ_TIMEOUT_SEC='15',TIMEOUT_SEC='60',OLLAMA_NUM_PREDICT='100',OLLAMA_TEMPERATURE='0.0',PROMPT_VERSION='v5-compact-decision-only',SCHEMA_VERSION='v4',OLLAMA_WAIT_RETRIES='30',OLLAMA_WAIT_SEC='2'),
       'intervention':dict(IN_TOPIC=topics['reasoning'],OUT_TOPIC=topics['intervention'],STATE_FILE=str(work/'state.json')),
-      'upstream':dict(REVISION_USERS=str(a.users),REVISION_PUBLICATION_POLICY=a.publication_policy),
+      'upstream':dict(REVISION_USERS=str(a.users),REVISION_PUBLICATION_POLICY=a.publication_policy,P2_REPLAY_ALLOWLIST=str(work/'allow.sqlite3')),
       'source':dict(REVISION_USERS=str(a.users),REVISION_STEPS=str(a.steps),REVISION_INTERVAL_SEC=str(a.interval),REVISION_JITTER_SEC=str(a.jitter),BASE_SEED=str(a.seed),REVISION_OFFSETS='0' if a.synchronized else '1',REVISION_MODE=a.mode,REVISION_FENCE_EVERY=str(a.fence_every),EMA_UPDATE_MINUTES='5',RUN_ID=tag),
     }
     c['scheduler'].update(REVISION_SCHEDULER_POLICY=a.policy,REVISION_ROUTING=a.routing,
@@ -160,13 +164,16 @@ def main():
     ap.add_argument('--source-clock',choices=('emission','planned'),default='emission')
     ap.add_argument('--warmup',type=int,default=0,help='real non-study model calls per model before source start')
     ap.add_argument('--evaluation',action='store_true',help='retain all valid outcomes including fallback or missing LLM path instead of requiring a successful path')
+    ap.add_argument('--docker-project',default='kafka-cep-prototype')
+    ap.add_argument('--resource-interval',type=float,default=5)
+    ap.add_argument('--skip-external-resources',action='store_true',help='Record explicit missing external resource scope; not for final resource comparisons')
     a=ap.parse_args()
     Policy(a.policy,a.routing,a.rate_mode,a.denial,a.max_wait_sec,a.evidence_weight)
     if not 1<=a.full_rate<=100 or not 1<=a.fast_rate<=100 or not 0<=a.warmup<=3:ap.error('Invalid rate/warmup')
     if not __debug__: ap.error('Verification requires assertions enabled')
     if a.mode=='coverage' and a.users%9!=0: ap.error('coverage requires a multiple of 9 users')
-    if not 1<=a.users<=20 or not 1<=a.steps<=60 or a.interval<1 or a.fence_every<1 or a.timeout<15:
-        ap.error('Revision 02 small correctness-run bounds; not a scaling runner')
+    if not 1<=a.users<=MAX_USERS or not 1<=a.steps<=MAX_STEPS or a.users*a.steps>MAX_RAW or a.interval<1 or a.fence_every<1 or a.timeout<15 or not 2<=a.resource_interval<=60:
+        ap.error(f'Bounded research workload: users <= {MAX_USERS}, steps <= {MAX_STEPS}, raw <= {MAX_RAW}; resource interval 2-60 s')
     plan=schedule(a.users,a.steps,a.interval,a.jitter,a.seed,not a.synchronized)
     hashes={p:sha(ROOT/p) for p in sorted(set(PATHS.values())|set(SUPPORT))}
     for p in hashes:
@@ -181,14 +188,19 @@ def main():
     import requests
     tag='rev_'+uuid.uuid4().hex[:12]; work=ROOT/'runs'/tag;work.mkdir(parents=True)
     topics={k:tag+'_'+k for k in ('raw','progress','changes','input','full','fast','reasoning','dropped','audit','downstream','intervention')}
-    conf=configs(a,tag,work,topics);register_events(work/'allow.json',[])
+    conf=configs(a,tag,work,topics);register_events(work/'allow.sqlite3',[])
     report=dict(pass_=False,scope='LIVE_INTERLEAVED_RAW_TO_BACKEND_EVALUATION' if a.evaluation else 'LIVE_INTERLEAVED_RAW_TO_BACKEND_CORRECTNESS',run_id=tag,topics=topics,configs=conf,
                 source_hashes=hashes,workload=vars(a),records={k:[] for k in topics if k not in ('raw','progress','changes')})
     report['pass']=False;report.pop('pass_');report['git_head']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     report['git_diff_sha256']=hashlib.sha256(subprocess.check_output(['git','diff','HEAD'],cwd=ROOT)).hexdigest()
     report['git_status']=subprocess.check_output(['git','status','--short'],cwd=ROOT,text=True)
     path=work/'report.json';write_json_atomic(path,report);print('REPORT',path,flush=True)
-    procs={}; reader=admin=watermark_reader=None; tps=[]; query=None
+    report['registry_backend']='SQLITE_SINGLE_TRUSTED_WRITER'
+    report['evidence_checkpoint']='DELTA_JSONL_PLUS_FINAL_JSON'
+    journal=DeltaJournal(work,'runner',interval_sec=2)
+    journal.checkpoint(report['records'],{'phase':'SETUP'},force=True)
+    procs={}; reader=admin=watermark_reader=monitor=None; tps=[]; query=None
+    runtime_counts=Counter()
     def start(r):
         with (work/(r+'.log')).open('w') as log:
             procs[r]=subprocess.Popen([sys.executable,'-u','-m',MODULES[r]],cwd=ROOT,env={**os.environ,**conf[r]},stdout=log,stderr=subprocess.STDOUT)
@@ -208,6 +220,8 @@ def main():
             for m in msgs:
                 if m.offset!=len(rr) or m.partition!=0: raise ValueError('Output offset discontinuity')
                 rr.append({'offset':m.offset,'partition':m.partition,'value':m.value})
+                if key=='audit' and m.value['outcome']=='DISPATCHED':runtime_counts['dispatch']+=1
+                if key=='downstream':runtime_counts['backend' if m.value['outcome']=='BACKEND_ACTION_COMPLETED' else 'reasoner_terminal']+=1
     def stop(r):
         if r not in procs:return
         p=procs[r]
@@ -249,6 +263,8 @@ def main():
         start('upstream');ready(('upstream',),'REVISION_UPSTREAM_READY')
         report['warmup']=warmup_models(conf,a.warmup)
         report['resource_samples']=[];last_resource_sample=0
+        if not a.skip_external_resources:
+            monitor=ResourceMonitor(work,a.docker_project,a.resource_interval);monitor.start()
         report['source_start_epoch_ms']=time.time_ns()//1000000
         active_start=time.monotonic()
         start('source');print('LIVE_SOURCE_STARTED',tag,flush=True)
@@ -257,50 +273,85 @@ def main():
             alive();read_outputs()
             if time.monotonic()-last_resource_sample>=1:
                 report['resource_samples'].append(sample_processes(procs));last_resource_sample=time.monotonic()
-            rr=report['records']; n=len(rr['input']); d=sum(x['value']['outcome']=='DISPATCHED' for x in rr['audit']);ra=sum(x['value']['outcome']!='BACKEND_ACTION_COMPLETED' for x in rr['downstream']);ia=len(rr['downstream'])-ra
-            if procs['source'].poll()==0 and drain_deadline is None:drain_deadline=time.monotonic()+a.timeout
+            rr=report['records']; n=len(rr['input']); d=runtime_counts['dispatch'];ra=runtime_counts['reasoner_terminal'];ia=runtime_counts['backend']
+            if procs['source'].poll()==0 and drain_deadline is None:
+                drain_deadline=time.monotonic()+a.timeout
+                report['source_exit_observed_epoch_ms']=time.time_ns()//1000000
             if drain_deadline and time.monotonic()>drain_deadline:raise TimeoutError('Post-source drain timeout')
             upstream_done='REVISION_UPSTREAM_COMPLETE' in (work/'upstream.log').read_text()
             if drain_deadline and upstream_done and n==len(rr['audit']) and ra==d and ia==len(rr['reasoning'])==len(rr['intervention']):
                 if quiet is None:quiet=time.monotonic()
                 if time.monotonic()-quiet>2:break
             else:quiet=None
+            status=dict(input=n,audit=len(rr['audit']),requests=d,backend=ia,source_done=drain_deadline is not None,upstream_done=upstream_done)
+            journal.checkpoint(rr,{'phase':'ACTIVE',**status})
             if time.monotonic()-last_progress>10:
-                print('PROGRESS',dict(input=n,audit=len(rr['audit']),requests=d,backend=ia,source_done=drain_deadline is not None,upstream_done=upstream_done),flush=True)
-                write_json_atomic(path,report);last_progress=time.monotonic()
+                print('PROGRESS',status,flush=True);last_progress=time.monotonic()
         else:raise TimeoutError('Integrated run timeout')
         # Stop only this run's CEP query, then verify every upstream partition has
         # actually been consumed. A quiet period alone does not certify windows.
         report['run_active_ms']=round((time.monotonic()-active_start)*1000,3)
         report['resource_samples'].append(sample_processes(procs))
+        report['active_end_epoch_ms']=time.time_ns()//1000000
+        report['observed_drain_ms']=report['active_end_epoch_ms']-report['source_exit_observed_epoch_ms']
+        if monitor is not None:report['external_resources']=monitor.stop();monitor=None
         terminate_query()
         upstream_tps=[TopicPartition(topics[k],0) for k in ('raw','progress','changes')]
         watermark_reader=make_reader(a.bootstrap)
         end=time.monotonic()+30
         while True:
-            alive();read_outputs();up=json.loads((work/'upstream.json').read_text())
+            alive();read_outputs();up_status=json.loads((work/'upstream_status.json').read_text())
             bounds=broker_bounds(watermark_reader,[tp.topic for tp in upstream_tps+tps],timeout=max(.1,end-time.monotonic()))
-            if (all(bounds[tp.topic]==(0,len(up[k])) for tp,k in zip(upstream_tps,('raw','markers','changes')))
+            if (all(bounds[tp.topic]==(0,up_status['counts'][k]) for tp,k in zip(upstream_tps,('raw','markers','changes')))
                     and all(bounds[tp.topic]==(0,len(report['records'][tp.topic.removeprefix(tag+'_')])) for tp in tps)):
                 report['broker_watermarks']={k:list(v) for k,v in bounds.items()};break
             if time.monotonic()>end:raise TimeoutError('Kafka readback did not drain')
             time.sleep(.2)
         stop('upstream');up=json.loads((work/'upstream.json').read_text());source=json.loads((work/'source.json').read_text())
+        read_outputs()
+        final_bounds=broker_bounds(watermark_reader,[tp.topic for tp in upstream_tps+tps],timeout=30)
+        assert all(final_bounds[tp.topic]==(0,len(up[k])) for tp,k in zip(upstream_tps,('raw','markers','changes'))),'Final upstream bounds mismatch'
+        assert all(final_bounds[tp.topic]==(0,len(report['records'][tp.topic.removeprefix(tag+'_')])) for tp in tps),'Final downstream bounds mismatch'
+        report['broker_watermarks']={k:list(v) for k,v in final_bounds.items()}
+        journal.checkpoint(report['records'],{'phase':'VERIFY'},force=True)
+        report['journal_verified_counts']={
+            'source':verify_delta_journal(work/'source_records.jsonl',{k:source[k] for k in ('raw','markers')}),
+            'upstream':verify_delta_journal(work/'upstream_records.jsonl',{k:up[k] for k in ('raw','markers','changes','fences','window_ledger','generated')}),
+            'runner':verify_delta_journal(work/'runner_records.jsonl',report['records'])}
+        registry=read_registry(work/'allow.sqlite3');write_json_atomic(work/'allow.json',registry)
         report['upstream_counts']={k:len(up[k]) for k in ('raw','markers','changes','fences','window_ledger','generated')}
-        report['publication_policy']=up['publication_policy'];report['window_outcomes']=up['window_outcomes'];report['input']=verify_upstream(source,up,report['records'],read_registry(work/'allow.json'),a.users,a.steps)
+        report['publication_policy']=up['publication_policy'];report['window_outcomes']=up['window_outcomes'];report['input']=verify_upstream(source,up,report['records'],registry,a.users,a.steps)
         report['upstream_verified']=True
         marker_acks={r['value']['marker_id']:r['ack_epoch_ms'] for r in source['markers']}
         report['progress_latencies']=[{**r,'marker_ack_to_verified_ms':r['verified_at_ms']-marker_acks[r['marker_id']]} for r in up['fences']]
         reconcile(report,require_replay=False);verify_audit_links(report);coverage_summary(report,up,a.mode,require_paths=not a.evaluation)
         report['evaluation_metrics']=metrics(report,source,up)
         report['window_counterfactual']=first_seen_comparison(up,json.loads((ROOT/'rule_engine/config.json').read_text()))
-        report['resource_scope']='RUNNER_OWNED_PYTHON_PROCESSES_ONLY; EXCLUDES EXTERNAL KAFKA, KSQLDB, OLLAMA/GPU'
+        report['resource_scope']='RUNNER_OWNED_PYTHON_PROCESSES_PLUS_SHARED_EXTERNAL_CONTAINER_AND_HOST_GPU_SAMPLES' if 'external_resources' in report else 'RUNNER_OWNED_PYTHON_PROCESSES_ONLY'
+        m=report['evaluation_metrics'];source_acks=[r['ack_epoch_ms'] for r in source['raw']]
+        span=(max(source_acks)-min(source_acks))/1000 if len(source_acks)>1 else 0
+        m['source_raw_ack_span_sec']=span
+        m['source_raw_ack_rate_per_sec']=(len(source_acks)-1)/span if span>0 else None
+        m['nominal_offered_raw_per_sec']=a.users/a.interval
+        m['online_progress_ack_to_verified_ms']=distribution([r['marker_ack_to_verified_ms'] for r in report['progress_latencies'] if not r['terminal']])
+        m['observed_drain_ms']=report['observed_drain_ms']
+        report['window_verification']=up['window_verification']
+        assert up['window_verification']['open_windows']==0
+        assert up['window_verification']['confirmed_memberships']==len(source_acks)*5
+        report['capacity_diagnostics']={'nominal_offered_raw_per_sec':m['nominal_offered_raw_per_sec'],
+              'achieved_raw_ack_rate_per_sec':m['source_raw_ack_rate_per_sec'],
+              'p95_emission_lateness_ms':m['source_emission_lateness_ms']['p95'],
+              'source_pacing_lateness_limit_ms':a.interval*1000,
+              'source_pacing_limit_crossed':m['source_emission_lateness_ms']['p95']>a.interval*1000,
+              'observed_drain_ms':report['observed_drain_ms'],
+              'scope':'SOURCE_PACING_DIAGNOSTIC_NOT_PROOF_OF_GPU_OR_BACKEND_SATURATION'}
         report['evaluation_metrics']['backend_actions_per_active_sec']=len(report['records']['intervention'])/(report['run_active_ms']/1000)
         assert hashes=={p:sha(ROOT/p) for p in hashes},'Service source changed during run'
         report['pass']=True
     except BaseException as e:
         report['pass']=False;report['error']=repr(e);raise
     finally:
+        if monitor is not None:report['external_resources']=monitor.stop()
         for r in ('source','upstream','scheduler','fast','full','intervention'):stop(r)
         if query:
             try:terminate_query()
@@ -312,6 +363,7 @@ def main():
         # Failure evidence must be retained, including all partial upstream records.
         if report.get('forced_stops') and report['pass']:
             report['pass']=False;report['error']='Forced service shutdown; inspect logs'
+        journal.checkpoint(report['records'],{'phase':'FINISHED','pass':report['pass'],'error':report.get('error')},force=True)
         write_json_atomic(path,report);print('REPORT',path,flush=True)
     if not report['pass']:raise RuntimeError(report.get('error','Integrated run failed'))
     print('REVISION_INTEGRATED_PASS',report['dominant_counts'],report['final_outcomes'],report['reasoner_outcomes'],flush=True)
