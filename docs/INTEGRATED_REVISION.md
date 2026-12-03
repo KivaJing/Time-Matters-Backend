@@ -151,3 +151,138 @@ online latency without separate reporting. Both models use the original settings
 warmed for this correctness run. Separate policy baselines, fallback admission,
 score sensitivity, formal disorder/load tests, quality benchmark and confidence
 intervals remain open. No changes were made to legacy rules or scheduling score.
+
+## Revision 03: scheduler alternatives and matched full-pipeline evaluation
+
+Actual `llm_reasoner/reasoning_scheduler.py` now reads explicit policy controls
+from `llm_reasoner/scheduler_policy.py`. Default `hybrid`, dynamic routing,
+rolling one-second admission and immediate rate-limit drop preserve the legacy
+policy definition, while adding audit metadata. The revised service does not
+use the separate P1 dispatcher or create source-code copies. The common
+coverage and evaluation runner remains `experiments/revision_integrated_run.py`.
+
+| Policy | Ready-item ordering | Coalesce | Priority filter | User cooldown |
+| --- | --- | --- | --- | --- |
+| `fifo` | FIFO by arrival, partition and offset | off | off | off |
+| `severity_priority` | severity then FIFO | off | off | off |
+| `priority_coalesce` | severity then FIFO | on | off | off |
+| `hybrid` | original priority score, stable ties | on | on | on |
+
+These are newly defined **actual-service** comparison arms, not a byte-for-byte
+reproduction of the separately frozen P1 T07–T10 dispatcher. All use the same
+confirmed semantic admission, R0 bypass, route functions, 100-ms ready hold,
+route-specific request caps, global/per-user pending bounds, model settings,
+reasoners and intervention engine. In `fixed` routing, the score for routing
+is computed with zero waiting age; `dynamic` uses the flush-time score. Hybrid
+queue ordering retains the full aged score in both cases. FIFO is FIFO among
+ready entries, with a rate-denied entry dropped under the default experimental
+admission. It is not a strict head-of-line blocking queue in the `wait` arm.
+The original capacity-before-replacement check and batch cooldown semantics
+are retained and should not be mistaken for an optimal scheduling design.
+
+The `token_bucket` alternative starts each route with a bucket capacity equal
+to its requests/s parameter, continuously refills at that rate using a monotonic
+clock, and consumes one token per ACKed request. The `rolling` default remains
+available for original-policy comparisons. Every core matrix arm uses the SAME
+3/4 token-bucket budgets. The burst behavior differs from the original rolling
+one-second limit; do not compare one limiter's result with the other's as if
+only ordering changed.
+
+`--denial drop` immediately drops a request for which its selected route lacks
+capacity; `wait` retains it in the bounded existing pending queue, revisits it
+at subsequent flushes, and expires it after `--max-wait-sec` from scheduler
+receipt (default 3 seconds, observed at discrete poll/flush opportunities).
+`fallback` can send a HIGH/VERY_HIGH full-route request to the fast model when
+full-route budget is unavailable and fast-route capacity is available;
+`fallback_wait` combines these alternatives. This is scheduler admission
+fallback, **not** retry after model failure. It is an experimental policy, not
+an independently validated safe intervention strategy. The Fast model cannot
+express all of the Full model's decisions; model/decision quality must be
+assessed before interpreting faster completion as better care.
+
+`--evidence-weight` optionally replaces the original E/5 term with weight*E,
+retaining the existing cap. Default behavior is exactly E/5. For evidence
+E in [0,10], the original term is in [0,2], not [0,20]. Sensitivity arms use
+multipliers 0, 0.2 and 2, without silently changing the selected default.
+All model budgets, prompts, parser/normalization and rule thresholds remain
+unchanged. Forced-route arms retain the R0 bypass.
+
+Additional scheduler audit fields preserve initial proposed route/score,
+flush-time preferred route, actual selected route, policy, budget-denial mode,
+reason for fallback, deferred checks, scheduler queue wait (monotonic receipt
+until dispatch/drop decision), and scheduler residence (receipt until output
+ACK, before audit publication). Coalescing and drop identities remain as in
+Revision 01. `--evaluation` separates run integrity from model completion: an
+expired, fallback or dropped result is not a failed measurement if reconciled.
+The coverage workload still requires all nine rules; the default correctness
+run still requires successful Fast and Full paths.
+
+For matched comparisons use `--source-clock planned`: the same deterministic
+synthetic schedule is aligned to a common 5-second event-time grid relative
+to each run epoch. Physical send timestamps are retained independently and
+source lateness is reported. The actual broker/CEP/semantic services still run
+in real time. Raw state/relative time, finalized logical window and published
+semantic fingerprints must match within each seed. This matches the exogenous
+trace and logical inputs, **not** exact physical scheduler arrival timing, which
+can differ with system backpressure. Matrix uses all matched windows to keep
+publication selection independent of the wall-clock TTL. Coverage mode with 18
+users repeats each of nine controlled scenario fixtures twice; its seeds vary
+arrival offsets/jitter, not the underlying controlled behavioural values. For
+behavioural seed variability use `--mode mixed_risk` in later experiments.
+
+The matrix can run sequentially in a deterministic randomized arm order:
+
+```sh
+python3 experiments/test_revision_policies.py
+python3 experiments/revision_evaluation_matrix.py --suite core --seeds 42 43 44 --users 18 --synchronized
+python3 experiments/revision_evaluation_matrix.py --execute --suite core --seeds 42 43 44 --users 18 --synchronized
+```
+
+The first command is fake-I/O testing. The second prints the plan; only the
+third creates fresh isolated topics and runs actual services. Core has five
+arms per seed (FIFO fixed, severity fixed, severity+coalescing fixed, hybrid
+fixed and hybrid dynamic). The `admission`, `rate`, `evidence` and `routes`
+suites use the same runner. They test drop/wait/fallback, 1/2 vs 3/4 vs 6/8
+budgets, evidence weight and route-only comparisons respectively. Run these
+only after inspecting the first core evidence. Optional real model warm-up
+(default one call per model in the matrix) runs before the source and is
+recorded separately; it uses a simple non-study JSON prompt with original
+model and generation options. No warm-up outputs enter the study Kafka topics.
+
+Reports include full per-event and severity lifecycle counts; stage delays
+and conditional latency distributions separated by ONLINE_PROGRESS and
+TERMINAL_SEAL; actual model results; simulator scenario onset to first backend
+coping message using the physical first-observation send time; opportunities
+with no coping action by end of run; and counts within 15/30/60-second
+**engineering** targets. These are not clinical deadlines. The scenario
+denominator includes undetected episodes and excludes baseline and the R0
+low-receptivity fixture. A backend coping action is not user delivery, and
+missing coping does not automatically imply a clinically incorrect decision.
+A first coping output can occur after its originating scenario ends, and is
+attributed using source context, not a clinical outcome assessment.
+
+Every new report also recomputes legacy first-seen candidate and dominant
+matches using the original `StateStore` and original required-field checks
+on the actual revised CEP changelog, versus the confirmed ledger, plus
+latest-window eligible R2/R3 triples and their terminal source steps/scenarios.
+This is a matched-changelog semantic counterfactual, NOT a rerun of the full
+legacy system and NOT external labels. Multiple changes (min count, update
+selection, event-time ordering/context) are combined in this contrast.
+
+The matrix writes `matrix.json`, `summary.csv`, arm logs and `archive_paths.txt`
+under `runs/matrix_<id>`; each live run retains its own full `runs/rev_<id>`
+evidence. It stops on the first integrity failure, source-code change or
+logical-input signature mismatch; failed attempts are retained. The Python
+service CPU seconds/RSS samples are only for runner-owned processes, excluding
+externally running Kafka/ksqlDB/Ollama/GPU; no whole-system resource or capacity
+conclusion is supported by them alone. Active-run backend throughput includes
+startup alignment and drain, not just completed-event latency.
+
+**Still bounded:** max 20 users, max 60 observations/user, one source and CEP
+partition. This patch does not remove the cumulative verification and report
+writing costs, validate distributed producers or crash recovery, provide the
+original full-system before/after scaling runs, independently labelled LLM
+quality, real load saturation, GPU/container telemetry, or revised production
+Compose. Do not remove the bounds and label the result formal scalability.
+The new policies and planned-source integration require real server validation;
+mocked budget/flush tests do not establish runtime throughput or superiority.

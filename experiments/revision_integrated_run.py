@@ -23,6 +23,8 @@ from revision_downstream_smoke import PATHS as DOWN_PATHS, MODULES as DOWN_MODUL
 from simulator.revision_source import schedule
 from rule_engine.window_contract import expected_windows, compare_windows
 from revision_broker_readback import make_reader, broker_bounds
+from llm_reasoner.scheduler_policy import Policy, POLICIES, ROUTING_MODES, RATE_MODES, DENIAL_MODES
+from revision_eval_metrics import metrics, sample_processes, first_seen_comparison
 
 PATHS={**DOWN_PATHS,'upstream':'rule_engine/rule_engine.py','source':'simulator/event_generator.py'}
 MODULES={**DOWN_MODULES,'upstream':'rule_engine.rule_engine','source':'simulator.event_generator'}
@@ -30,7 +32,7 @@ SUPPORT=['revision_runtime.py','rule_engine/confirmed_pipeline.py','rule_engine/
          'rule_engine/state_store.py','rule_engine/rules.py','rule_engine/config.json',
          'simulator/revision_source.py','ksqldb/deploy_ksql.py','ksqldb/ksql_config.json',
          'experiments/revision_integrated_run.py','experiments/revision_downstream_smoke.py',
-         'experiments/revision_broker_readback.py']
+         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','llm_reasoner/scheduler_policy.py']
 MODEL_SPEC={'fast':('http://localhost:11435','granite3-moe:1b','d84e1e38ee39effcc54c07565057c041992325c1aca40afe5e503d3c6d1370fb'),
             'full':('http://localhost:11434','llama3.2:3b','a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72')}
 
@@ -47,6 +49,13 @@ def configs(a,tag,work,topics):
       'upstream':dict(REVISION_USERS=str(a.users),REVISION_PUBLICATION_POLICY=a.publication_policy),
       'source':dict(REVISION_USERS=str(a.users),REVISION_STEPS=str(a.steps),REVISION_INTERVAL_SEC=str(a.interval),REVISION_JITTER_SEC=str(a.jitter),BASE_SEED=str(a.seed),REVISION_OFFSETS='0' if a.synchronized else '1',REVISION_MODE=a.mode,REVISION_FENCE_EVERY=str(a.fence_every),EMA_UPDATE_MINUTES='5',RUN_ID=tag),
     }
+    c['scheduler'].update(REVISION_SCHEDULER_POLICY=a.policy,REVISION_ROUTING=a.routing,
+                          REVISION_RATE_MODE=a.rate_mode,REVISION_DENIAL=a.denial,
+                          REVISION_MAX_WAIT_SEC=str(a.max_wait_sec),
+                          REVISION_EVIDENCE_WEIGHT='' if a.evidence_weight is None else str(a.evidence_weight),
+                          MAX_LLM_REQUESTS_PER_SEC=str(a.full_rate),MAX_FAST_LLM_REQUESTS_PER_SEC=str(a.fast_rate),
+                          FORCE_ROUTE=a.force_route)
+    c['source']['REVISION_SOURCE_CLOCK']=a.source_clock
     for r in c: c[r].update(base,GROUP_ID=tag+'_'+r)
     return c
 
@@ -88,7 +97,7 @@ def verify_audit_links(report):
     report['audit_offset_lineage_verified']=True
 
 
-def coverage_summary(report,up,mode):
+def coverage_summary(report,up,mode,require_paths=True):
     rec={k:[r['value'] for r in v] for k,v in report['records'].items()}
     inputs={r['semantic_event_id']:r for r in report['input']}
     outcomes=defaultdict(Counter)
@@ -112,8 +121,27 @@ def coverage_summary(report,up,mode):
         report['r0_suppression_observed']=any(inputs[v['semantic_event_id']]['rule_id']=='R0' and v['action']=='SUPPRESS_INTERVENTION' for v in rec['intervention'])
         report['direct_rule_observed']=any(v.get('reasoning_mode')=='rule_based' for v in rec['reasoning'])
         assert not report['missing_dominant_rules'] and not report['missing_candidate_rules'], 'Missing runtime rule coverage; preserve report'
-        assert report['r0_suppression_observed'] and report['direct_rule_observed'], 'Missing deterministic path'
-        assert report['real_fast_success'] and report['real_full_success'], 'Missing successful actual LLM path; inspect fallback/expiry'
+        report['coverage_path_gate_pass']=bool(report['r0_suppression_observed'] and report['direct_rule_observed'] and report['real_fast_success'] and report['real_full_success'])
+        if require_paths:
+            assert report['r0_suppression_observed'] and report['direct_rule_observed'], 'Missing deterministic path'
+            assert report['real_fast_success'] and report['real_full_success'], 'Missing successful actual LLM path; inspect fallback/expiry'
+
+
+def warmup_models(conf, repetitions):
+    """Explicit real, non-study requests before the source starts. No Kafka writes."""
+    import requests
+    results=[]
+    for _ in range(repetitions):
+        for role in ('fast','full'):
+            c=conf[role];options={'temperature':float(c['OLLAMA_TEMPERATURE']),'num_predict':int(c['OLLAMA_NUM_PREDICT'])}
+            if role=='fast': options['num_ctx']=int(c['OLLAMA_NUM_CTX'])
+            payload={'model':c['MODEL'],'stream':False,'format':'json','options':options}
+            if role=='fast':payload['prompt']='Return only JSON: {"urgency":50,"intervention_type":"none"}'
+            else:payload['messages']=[{'role':'user','content':'Return only JSON: {"urgency":50,"decision":"MONITOR","confidence":0.5}'}]
+            t=time.monotonic();response=requests.post(c['OLLAMA_URL'],json=payload,timeout=(2,60));response.raise_for_status();body=response.json()
+            if body.get('done') is not True:raise RuntimeError('Incomplete model warm-up: '+role)
+            results.append({'role':role,'model':c['MODEL'],'elapsed_ms':round((time.monotonic()-t)*1000,3),'load_duration_ns':body.get('load_duration'),'total_duration_ns':body.get('total_duration')})
+    return results
 
 
 def main():
@@ -124,9 +152,19 @@ def main():
     ap.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'),default='all_matched_windows');
     ap.add_argument('--seed',type=int,default=42);ap.add_argument('--synchronized',action='store_true');ap.add_argument('--fence-every',type=int,default=1)
     ap.add_argument('--timeout',type=int,default=120,help='drain timeout after source process exits')
+    ap.add_argument('--policy',choices=POLICIES,default='hybrid');ap.add_argument('--routing',choices=ROUTING_MODES,default='dynamic')
+    ap.add_argument('--rate-mode',choices=RATE_MODES,default='rolling');ap.add_argument('--denial',choices=DENIAL_MODES,default='drop')
+    ap.add_argument('--full-rate',type=int,default=3);ap.add_argument('--fast-rate',type=int,default=4)
+    ap.add_argument('--max-wait-sec',type=float,default=3);ap.add_argument('--evidence-weight',type=float)
+    ap.add_argument('--force-route',choices=('','rule_based','fast_llm','llm'),default='')
+    ap.add_argument('--source-clock',choices=('emission','planned'),default='emission')
+    ap.add_argument('--warmup',type=int,default=0,help='real non-study model calls per model before source start')
+    ap.add_argument('--evaluation',action='store_true',help='retain all valid outcomes including fallback or missing LLM path instead of requiring a successful path')
     a=ap.parse_args()
+    Policy(a.policy,a.routing,a.rate_mode,a.denial,a.max_wait_sec,a.evidence_weight)
+    if not 1<=a.full_rate<=100 or not 1<=a.fast_rate<=100 or not 0<=a.warmup<=3:ap.error('Invalid rate/warmup')
     if not __debug__: ap.error('Verification requires assertions enabled')
-    if a.mode=='coverage' and a.users!=9: ap.error('coverage requires 9 users')
+    if a.mode=='coverage' and a.users%9!=0: ap.error('coverage requires a multiple of 9 users')
     if not 1<=a.users<=20 or not 1<=a.steps<=60 or a.interval<1 or a.fence_every<1 or a.timeout<15:
         ap.error('Revision 02 small correctness-run bounds; not a scaling runner')
     plan=schedule(a.users,a.steps,a.interval,a.jitter,a.seed,not a.synchronized)
@@ -136,6 +174,7 @@ def main():
     cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12)
     print('PLAN: actual source -> Kafka/ksqlDB -> confirmed rule engine -> real scheduler/fast/full/intervention; isolated topics',flush=True)
     print('WORKLOAD',json.dumps(dict(mode=a.mode,users=a.users,steps=a.steps,raw=len(plan),planned_span_sec=round(plan[-1][0],3),seed=a.seed)),flush=True)
+    print('POLICY',json.dumps(dict(policy=a.policy,routing=a.routing,rate_mode=a.rate_mode,denial=a.denial,full_rate=a.full_rate,fast_rate=a.fast_rate,evidence_weight=a.evidence_weight,source_clock=a.source_clock,warmup=a.warmup)),flush=True)
     if not a.execute:return
     from kafka import KafkaConsumer, TopicPartition
     from kafka.admin import KafkaAdminClient, NewTopic
@@ -143,7 +182,7 @@ def main():
     tag='rev_'+uuid.uuid4().hex[:12]; work=ROOT/'runs'/tag;work.mkdir(parents=True)
     topics={k:tag+'_'+k for k in ('raw','progress','changes','input','full','fast','reasoning','dropped','audit','downstream','intervention')}
     conf=configs(a,tag,work,topics);register_events(work/'allow.json',[])
-    report=dict(pass_=False,scope='LIVE_INTERLEAVED_RAW_TO_BACKEND_CORRECTNESS',run_id=tag,topics=topics,configs=conf,
+    report=dict(pass_=False,scope='LIVE_INTERLEAVED_RAW_TO_BACKEND_EVALUATION' if a.evaluation else 'LIVE_INTERLEAVED_RAW_TO_BACKEND_CORRECTNESS',run_id=tag,topics=topics,configs=conf,
                 source_hashes=hashes,workload=vars(a),records={k:[] for k in topics if k not in ('raw','progress','changes')})
     report['pass']=False;report.pop('pass_');report['git_head']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     report['git_diff_sha256']=hashlib.sha256(subprocess.check_output(['git','diff','HEAD'],cwd=ROOT)).hexdigest()
@@ -208,10 +247,16 @@ def main():
         ready(('fast','full','intervention'),'P2_CONSUMER_READY')
         start('scheduler');ready(('scheduler',),'REVISION_SCHEDULER_READY')
         start('upstream');ready(('upstream',),'REVISION_UPSTREAM_READY')
+        report['warmup']=warmup_models(conf,a.warmup)
+        report['resource_samples']=[];last_resource_sample=0
+        report['source_start_epoch_ms']=time.time_ns()//1000000
+        active_start=time.monotonic()
         start('source');print('LIVE_SOURCE_STARTED',tag,flush=True)
         absolute_deadline=time.monotonic()+plan[-1][0]+a.timeout+90;drain_deadline=None;quiet=None;last_progress=0
         while time.monotonic()<absolute_deadline:
             alive();read_outputs()
+            if time.monotonic()-last_resource_sample>=1:
+                report['resource_samples'].append(sample_processes(procs));last_resource_sample=time.monotonic()
             rr=report['records']; n=len(rr['input']); d=sum(x['value']['outcome']=='DISPATCHED' for x in rr['audit']);ra=sum(x['value']['outcome']!='BACKEND_ACTION_COMPLETED' for x in rr['downstream']);ia=len(rr['downstream'])-ra
             if procs['source'].poll()==0 and drain_deadline is None:drain_deadline=time.monotonic()+a.timeout
             if drain_deadline and time.monotonic()>drain_deadline:raise TimeoutError('Post-source drain timeout')
@@ -226,6 +271,8 @@ def main():
         else:raise TimeoutError('Integrated run timeout')
         # Stop only this run's CEP query, then verify every upstream partition has
         # actually been consumed. A quiet period alone does not certify windows.
+        report['run_active_ms']=round((time.monotonic()-active_start)*1000,3)
+        report['resource_samples'].append(sample_processes(procs))
         terminate_query()
         upstream_tps=[TopicPartition(topics[k],0) for k in ('raw','progress','changes')]
         watermark_reader=make_reader(a.bootstrap)
@@ -244,7 +291,11 @@ def main():
         report['upstream_verified']=True
         marker_acks={r['value']['marker_id']:r['ack_epoch_ms'] for r in source['markers']}
         report['progress_latencies']=[{**r,'marker_ack_to_verified_ms':r['verified_at_ms']-marker_acks[r['marker_id']]} for r in up['fences']]
-        reconcile(report,require_replay=False);verify_audit_links(report);coverage_summary(report,up,a.mode)
+        reconcile(report,require_replay=False);verify_audit_links(report);coverage_summary(report,up,a.mode,require_paths=not a.evaluation)
+        report['evaluation_metrics']=metrics(report,source,up)
+        report['window_counterfactual']=first_seen_comparison(up,json.loads((ROOT/'rule_engine/config.json').read_text()))
+        report['resource_scope']='RUNNER_OWNED_PYTHON_PROCESSES_ONLY; EXCLUDES EXTERNAL KAFKA, KSQLDB, OLLAMA/GPU'
+        report['evaluation_metrics']['backend_actions_per_active_sec']=len(report['records']['intervention'])/(report['run_active_ms']/1000)
         assert hashes=={p:sha(ROOT/p) for p in hashes},'Service source changed during run'
         report['pass']=True
     except BaseException as e:

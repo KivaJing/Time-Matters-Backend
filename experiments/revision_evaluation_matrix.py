@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Sequential matched full-pipeline comparisons. No run until --execute.
+Stops at first integrity failure, retains every attempted run and pairing result.
+"""
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT=Path(__file__).resolve().parents[1]
+RUNNER=ROOT/'experiments/revision_integrated_run.py'
+
+
+def profiles(suite):
+    base=['--rate-mode','token_bucket','--full-rate','3','--fast-rate','4','--denial','drop']
+    if suite=='core':
+        return {name:base+['--policy',policy,'--routing',route] for name,policy,route in (
+            ('fifo_fixed','fifo','fixed'),('severity_fixed','severity_priority','fixed'),
+            ('priority_coalesce_fixed','priority_coalesce','fixed'),('hybrid_fixed','hybrid','fixed'),('hybrid_dynamic','hybrid','dynamic'))}
+    if suite=='admission':
+        return {mode:base[:-2]+['--policy','hybrid','--routing','dynamic','--denial',mode] for mode in ('drop','wait','fallback','fallback_wait')}
+    if suite=='rate':
+        return {f'rate_{full}_{fast}':['--rate-mode','token_bucket','--policy','hybrid','--routing','dynamic','--denial','drop','--full-rate',str(full),'--fast-rate',str(fast)] for full,fast in ((1,2),(3,4),(6,8))}
+    if suite=='evidence':
+        return {f'weight_{w}':base+['--policy','hybrid','--routing','dynamic','--evidence-weight',str(w)] for w in (.0,.2,2.)}
+    if suite=='routes':
+        return {name:base+['--policy','hybrid','--routing','dynamic','--force-route',force] for name,force in (('hybrid',''),('fast_only','fast_llm'),('full_only','llm'),('rule_only','rule_based'))}
+    raise ValueError(suite)
+
+
+def plan(a):
+    arms=profiles(a.suite); result=[]
+    for seed in a.seeds:
+        order=list(arms);random.Random(seed).shuffle(order)
+        for name in order:
+            args=[sys.executable,str(RUNNER),'--execute','--evaluation','--source-clock','planned','--publication-policy','all_matched_windows',
+                  '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',a.mode,'--users',str(a.users),'--steps',str(a.steps),
+                  '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout)]
+            if a.synchronized:args+=['--synchronized']
+            args+=arms[name]
+            result.append({'seed':seed,'profile':name,'command':args})
+    return result
+
+
+def flatten(report,profile,seed):
+    m=report['evaluation_metrics'];h=m['high_or_very_high'];medium=m['by_severity'].get('MEDIUM',{});n=len(report['input']);out=report['final_outcomes'];e=m['risk_episodes']
+    online=m['by_confirmation_trigger'].get('ONLINE_PROGRESS',{})
+    def p95(metric):return online.get(metric,{}).get('p95')
+    return dict(seed=seed,profile=profile,run_id=report['run_id'],semantic=n,backend=out.get('BACKEND_ACTION_COMPLETED',0),coalesced=out.get('COALESCED',0),
+                dropped=out.get('DROPPED',0),reasoner_terminated=n-sum(out.get(k,0) for k in ('BACKEND_ACTION_COMPLETED','COALESCED','DROPPED','REJECTED')),
+                high_offered=h.get('input',0),high_backend=h.get('BACKEND_ACTION_COMPLETED',0),high_coping=h.get('coping_message',0),high_dropped=h.get('DROPPED',0),high_coalesced=h.get('COALESCED',0),
+                medium_offered=medium.get('input',0),medium_backend=medium.get('BACKEND_ACTION_COMPLETED',0),medium_coping=medium.get('coping_message',0),medium_dropped=medium.get('DROPPED',0),medium_coalesced=medium.get('COALESCED',0),
+                risk_episodes=e['episodes'],episodes_coping=e['coping_generated'],episodes_no_coping=e['no_coping_by_end'],episodes_coping_30s=e['coping_by_deadline']['30000'],
+                online_completed_sent_to_backend_p95_ms=p95('source_sent_to_backend_ms'),online_sent_to_confirmation_p95_ms=p95('source_sent_to_confirmation_ms'),
+                online_scheduler_queue_wait_p95_ms=p95('scheduler_queue_wait_ms'),route_changes=m['route_changes'].get('changed',0),fallback_dispatch=m['route_changes'].get('fallback_dispatch',0),
+                llm_completed=report['reasoner_outcomes'].get('REASONING_COMPLETED',0),llm_fallback=report['reasoner_outcomes'].get('REASONING_FALLBACK',0),
+                raw_schema_valid=report['raw_model_schema_valid_count'],model_outputs=report['model_output_count'],backend_per_active_sec=m['backend_actions_per_active_sec'])
+
+
+def run(a,items):
+    work=ROOT/'runs'/('matrix_'+uuid.uuid4().hex[:12]);work.mkdir(parents=True)
+    path=work/'matrix.json';summary={'pass':False,'suite':a.suite,'scope':'MATCHED_LOGICAL_INPUT_FULL_PIPELINE_NOT_IDENTICAL_REAL_ARRIVAL_TIMES','arguments':vars(a),
+                      'matrix_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'plan':items,'runs':[],'rows':[],'matched_signatures':{}}
+    def save():
+        tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(summary,indent=2,allow_nan=False));tmp.replace(path)
+        paths=[str(work.relative_to(ROOT))]
+        for entry in summary['runs']:
+            if entry['run_path']:
+                run_dir=Path(entry['run_path']).resolve().parent
+                if run_dir.parent==ROOT/'runs' and run_dir.name.startswith('rev_'):
+                    paths.append(str(run_dir.relative_to(ROOT)))
+        (work/'archive_paths.txt').write_text('\n'.join(dict.fromkeys(paths))+'\n')
+        if summary['rows']:
+            with (work/'summary.csv').open('w',newline='') as f:
+                writer=csv.DictWriter(f,fieldnames=list(summary['rows'][0]));writer.writeheader();writer.writerows(summary['rows'])
+    print('MATRIX_REPORT',path,flush=True);save()
+    try:
+        for i,item in enumerate(items):
+            entry={**item,'pass':False,'run_path':None};summary['runs'].append(entry);save()
+            print('MATRIX_RUN',i+1,len(items),item['seed'],item['profile'],flush=True)
+            log=work/(f'{i+1:02d}_{item["seed"]}_{item["profile"]}.log')
+            with log.open('w') as f, subprocess.Popen(item['command'],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1) as proc:
+                try:
+                    for line in proc.stdout:
+                        f.write(line);f.flush();print(line,end='',flush=True)
+                        if line.startswith('REPORT '):entry['run_path']=line.strip().split(' ',1)[1];save()
+                    rc=proc.wait()
+                except BaseException:
+                    if proc.poll() is None:proc.send_signal(2)
+                    proc.wait();raise
+            entry['returncode']=rc
+            if rc or not entry['run_path']:raise RuntimeError('Integrated run failed; retained evidence: '+str(entry))
+            rpath=Path(entry['run_path']);r=json.loads(rpath.read_text())
+            if not r['pass']:raise RuntimeError('Run report failed')
+            entry['report_sha256']=hashlib.sha256(rpath.read_bytes()).hexdigest()
+            entry['source_hashes']=r['source_hashes']
+            if summary.get('source_hashes') and summary['source_hashes']!=r['source_hashes']:raise RuntimeError('Code changed between arms')
+            summary['source_hashes']=r['source_hashes']
+            signature=r['evaluation_metrics']['matched_signatures'];seed=str(item['seed'])
+            if not signature:raise RuntimeError('No logical pairing signature')
+            prior=summary['matched_signatures'].setdefault(seed,signature)
+            entry['matched_signatures']=signature
+            if signature!=prior:raise RuntimeError('Matched logical input/window/semantic signature mismatch; do not pool these arms')
+            entry['pass']=True;row=flatten(r,item['profile'],item['seed']);summary['rows'].append(row);save()
+            print('MATRIX_RUN_PASS',json.dumps(row),flush=True)
+        summary['pass']=True
+    except BaseException as e:
+        summary['error']=repr(e);raise
+    finally:
+        save();print('MATRIX_REPORT',path,flush=True)
+    print('REVISION_MATRIX_PASS',len(items),flush=True)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes'),default='core')
+    p.add_argument('--seeds',type=int,nargs='+',default=[42]);p.add_argument('--users',type=int,default=18);p.add_argument('--steps',type=int,default=12)
+    p.add_argument('--interval',type=float,default=5);p.add_argument('--jitter',type=float,default=.1);p.add_argument('--synchronized',action='store_true')
+    p.add_argument('--mode',choices=('coverage','mixed_risk'),default='coverage');p.add_argument('--warmup',type=int,default=1);p.add_argument('--timeout',type=int,default=120)
+    p.add_argument('--bootstrap',default='localhost:9092');p.add_argument('--ksql-url',default='http://localhost:8088');a=p.parse_args()
+    if not __debug__:p.error('Run without -O')
+    if len(set(a.seeds))!=len(a.seeds) or not 1<=a.users<=20 or (a.mode=='coverage' and a.users%9):p.error('Invalid unique seeds or bounded user count')
+    if not 12<=a.steps<=60 or a.interval<1 or not 0<=a.jitter<a.interval/2 or not 0<=a.warmup<=3 or a.timeout<15:p.error('Invalid workload or warm-up')
+    items=plan(a);print('MATRIX_PLAN',json.dumps([{'seed':x['seed'],'profile':x['profile']} for x in items]),flush=True)
+    if a.execute:run(a,items)
+
+if __name__=='__main__':main()

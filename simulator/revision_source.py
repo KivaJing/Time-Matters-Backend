@@ -1,6 +1,6 @@
 """Finite, single-owner source with ACKed per-user progress. Real interleaved sends.
-Not a distributed producer protocol. The actual event timestamp is emission time;
-planned schedule is retained separately so lateness of the generator is visible.
+Not a distributed producer protocol. Emission or grid-aligned planned event time;
+actual send timestamps remain separate in both modes.
 """
 import heapq
 import os
@@ -65,17 +65,26 @@ def run_source(make_event, mixed_risk_state, stable_seed):
     interval=float(os.environ['REVISION_INTERVAL_SEC']); jitter=float(os.environ['REVISION_JITTER_SEC'])
     seed=int(os.environ['BASE_SEED']); offsets=os.environ['REVISION_OFFSETS']=='1'
     mode=os.environ['REVISION_MODE']; every=int(os.environ.get('REVISION_FENCE_EVERY','1'))
-    if mode not in ('coverage','mixed_risk') or (mode=='coverage' and users!=9) or every<1:
+    clock=os.environ.get('REVISION_SOURCE_CLOCK','emission')
+    if clock not in ('emission','planned'): raise ValueError('Invalid source clock')
+    if mode not in ('coverage','mixed_risk') or (mode=='coverage' and users%9!=0) or every<1:
         raise ValueError('Invalid revision source mode/fence frequency')
     plan=schedule(users,steps,interval,jitter,seed,offsets)
     report=dict(pass_=False,scope='SINGLE_OWNER_INTERLEAVED_SOURCE',raw=[],markers=[],
-                users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode)
+                users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode,source_clock=clock)
     write_json_atomic(report_path,report)
     p=Producer({'bootstrap.servers':os.environ['BOOTSTRAP'],'acks':'all',
                 'enable.idempotence':True,'message.timeout.ms':12000,'linger.ms':0})
     counts=defaultdict(int); hashes=defaultdict(str); previous=defaultdict(lambda:None)
     last_time={}; last_scenario={}; onset={}; rngs={i:random.Random(stable_seed('user_'+str(i+1),seed)) for i in range(users)}
     start=time.monotonic(); epoch=time.time_ns()//1_000_000
+    if clock=='planned':
+        # Align the synthetic event-time grid across independent matched runs.
+        # Source sends are still paced by real monotonic wall-clock time.
+        aligned=(epoch//5000+1)*5000
+        start+=(aligned-epoch)/1000
+        epoch=aligned
+    report['event_time_epoch_ms']=epoch
     def marker(user, terminal=False):
         safe=last_time[user]+30001 if terminal else last_time[user]
         m=progress_marker(tag,user,counts[user],hashes[user],previous[user],safe,terminal,time.time_ns()//1_000_000)
@@ -85,8 +94,9 @@ def run_source(make_event, mixed_risk_state, stable_seed):
         for delay,i,step in plan:
             time.sleep(max(0,start+delay-time.monotonic()))
             user='user_'+str(i+1)
-            scenario,state=coverage_state(i,step) if mode=='coverage' else mixed_risk_state(step,rngs[i])
+            scenario,state=coverage_state(i%9,step) if mode=='coverage' else mixed_risk_state(step,rngs[i])
             e=make_event(user,state,scenario,step)
+            if clock=='planned': e['timestamp']=epoch+round(delay*1000)
             ts=e['timestamp']
             if ts<=last_time.get(user,-1): raise RuntimeError('Non-increasing source event time')
             if last_scenario.get(user)!=scenario: onset[user]=ts

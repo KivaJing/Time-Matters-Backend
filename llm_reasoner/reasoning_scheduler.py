@@ -13,6 +13,9 @@ from kafka.errors import NoBrokersAvailable
 
 
 from revision_runtime import LINEAGE, admission_error, audit_id, read_registry, validate_service_scope
+from llm_reasoner.scheduler_policy import Policy, TokenBucket, budget
+
+POLICY = Policy.from_env(os.environ)
 
 SEEN = set()
 AUDIT_TOPIC = os.getenv('P2_AUDIT_TOPIC')
@@ -22,7 +25,16 @@ def audit(producer, entry, outcome, **extra):
     record = {**lineage(e), 'outcome': outcome, 'input_topic': entry['topic'],
               'input_partition': entry['partition'], 'input_offset': entry['offset'],
               'audit_event_id': audit_id(entry['topic'], entry['partition'], entry['offset'], outcome),
-              'audit_ts_ms': int(time.time()*1000), **extra}
+              'audit_ts_ms': int(time.time()*1000),
+              'scheduler_policy': POLICY.name, 'routing_mode': POLICY.routing,
+              'rate_mode': POLICY.rate_mode, 'denial_mode': POLICY.denial,
+              'scheduler_arrival_ms': entry.get('arrival_epoch_ms'),
+              'scheduler_residence_ms': round(max(0, time.monotonic()-entry['arrived_mono'])*1000,3) if 'arrived_mono' in entry else None,
+              'scheduler_queue_wait_ms': entry.get('queue_wait_ms'),
+              'initial_route': entry.get('initial_route'), 'initial_score': entry.get('initial_score'),
+              'preferred_route': entry.get('preferred_route'),
+              'admission_reason': entry.get('admission_reason'),
+              'deferred_checks': entry.get('deferred_checks',0), **extra}
     producer.send(AUDIT_TOPIC,key=entry['key'],value=record).get(timeout=10)
 
 BOOTSTRAP = os.getenv("BOOTSTRAP", "localhost:9092")
@@ -178,7 +190,7 @@ def user_in_cooldown(user_id: str, last_enqueued_by_user: Dict[str, float]) -> b
     if DISABLE_LOAD_CONTROL:
         return False
 
-    if not ENABLE_USER_COOLDOWN:
+    if not ENABLE_USER_COOLDOWN or not POLICY.cooldown:
         return False
 
     last_ts = last_enqueued_by_user.get(str(user_id))
@@ -191,6 +203,8 @@ def admission_allowed(recent_enqueues: deque, max_rate_per_sec: float) -> bool:
     if DISABLE_LOAD_CONTROL:
         return True
 
+    if isinstance(recent_enqueues, TokenBucket):
+        return recent_enqueues.available()
     now = time.time()
     while recent_enqueues and (now - recent_enqueues[0]) > 1.0:
         recent_enqueues.popleft()
@@ -421,7 +435,7 @@ def should_drop_by_priority(
     if DISABLE_LOAD_CONTROL:
         return False, None
 
-    if not ENABLE_PRIORITY_FILTER:
+    if not ENABLE_PRIORITY_FILTER or not POLICY.priority_filter:
         return False, None
 
     severity = str(semantic_event.get("severity") or "").upper()
@@ -436,7 +450,7 @@ def should_drop_by_priority(
     return False, None
 
 
-def compute_priority_score(evt: Dict[str, Any], waiting_sec: float = 0.0) -> float:
+def compute_priority_score(evt: Dict[str, Any], waiting_sec: float = 0.0, evidence_weight: float | None = None) -> float:
     semantic_type = str(evt.get("semantic_type") or "")
     severity = str(evt.get("severity") or "").upper()
     evidence = evt.get("evidence") or {}
@@ -479,7 +493,7 @@ def compute_priority_score(evt: Dict[str, Any], waiting_sec: float = 0.0) -> flo
         max(0.0, 10.0 - self_efficacy),
     )
 
-    score += min(20.0, evidence_strength / 5.0)
+    score += min(20.0, evidence_strength / 5.0 if evidence_weight is None else evidence_strength * evidence_weight)
 
     # Aging bonus prevents starvation of events that remain pending.
     score += min(15.0, waiting_sec * 5.0)
@@ -624,6 +638,8 @@ def _send_to_route(
 
         request_payload = build_request_payload(semantic_event, route="llm")
         request_payload['priority_score'] = entry.get('priority_score')
+        request_payload['preferred_route'] = entry.get('preferred_route', route)
+        request_payload['admission_reason'] = entry.get('admission_reason')
         send_future = producer.send(OUT_REQUEST_TOPIC, key=user_id, value=request_payload)
         send_future.get(timeout=10)
         audit(producer, entry, 'DISPATCHED', selected_route='llm', request_id=request_payload['request_id'], priority_score=entry.get('priority_score'))
@@ -655,6 +671,8 @@ def _send_to_route(
 
         request_payload = build_request_payload(semantic_event, route="fast_llm")
         request_payload['priority_score'] = entry.get('priority_score')
+        request_payload['preferred_route'] = entry.get('preferred_route', route)
+        request_payload['admission_reason'] = entry.get('admission_reason')
         send_future = producer.send(OUT_FAST_REQUEST_TOPIC, key=user_id, value=request_payload)
         send_future.get(timeout=10)
         audit(producer, entry, 'DISPATCHED', selected_route='fast_llm', request_id=request_payload['request_id'], priority_score=entry.get('priority_score'))
@@ -704,20 +722,37 @@ def flush_ready_coalesced(
         semantic_event = entry["semantic_event"]
         user_id = str(semantic_event.get("user_id"))
 
-        if user_in_cooldown(user_id, last_enqueued_by_user):
+        waiting_sec = max(0.0, now - entry["flush_at"] + COALESCE_SEC)
+        bounded = POLICY.denial in ('wait','fallback_wait')
+        elapsed = time.monotonic()-entry['arrived_mono']
+        if user_in_cooldown(user_id, last_enqueued_by_user) and not (bounded and elapsed >= POLICY.max_wait_sec):
             continue
 
-        waiting_sec = max(0.0, now - entry["flush_at"] + COALESCE_SEC)
-        score = compute_priority_score(semantic_event, waiting_sec=waiting_sec)
-        route = choose_route_with_score(semantic_event, score)
+        score = compute_priority_score(semantic_event, waiting_sec=waiting_sec, evidence_weight=POLICY.evidence_weight)
+        route_score = score if POLICY.routing=='dynamic' else compute_priority_score(semantic_event, evidence_weight=POLICY.evidence_weight)
+        route = choose_route_with_score(semantic_event, route_score)
         entry["priority_score"] = score
+        entry['preferred_route'] = route
         scored.append((score, route, key, entry))
 
-    # high score first
-    scored.sort(key=lambda x: x[0], reverse=True)
+    # Preserve the legacy stable score ordering for the default hybrid policy.
+    scored.sort(key=lambda x: -x[0] if POLICY.name=='hybrid' else POLICY.order(x[0], x[3]))
 
     for score, route, key, entry in scored:
+        # Budget is evaluated immediately before dispatch, after previous ACKs.
+        full_ok = admission_allowed(recent_llm_enqueues, MAX_LLM_REQUESTS_PER_SEC)
+        fast_ok = admission_allowed(recent_fast_llm_enqueues, MAX_FAST_LLM_REQUESTS_PER_SEC)
+        selected, disposition, reason = POLICY.resolve(route, entry['semantic_event'].get('severity'), full_ok, fast_ok, time.monotonic()-entry['arrived_mono'])
+        if disposition=='wait':
+            entry['deferred_checks']=entry.get('deferred_checks',0)+1
+            continue
+        entry['admission_reason']=reason
+        entry['queue_wait_ms']=round(max(0,time.monotonic()-entry['arrived_mono'])*1000,3)
         pending_coalesce.pop(key, None)
+        if disposition=='drop':
+            emit_dropped(producer,tracker,entry,build_dropped_event(entry['semantic_event'], reason, detail=f'preferred_route={route}'))
+            continue
+        route=selected
         _send_to_route(
             route=route,
             producer=producer,
@@ -742,6 +777,8 @@ def flush_ready_coalesced(
 
 def main():
     validate_service_scope("scheduler")
+    if DISABLE_LOAD_CONTROL and POLICY.rate_mode!='rolling':
+        raise ValueError('Uncontrolled mode is incompatible with token bucket')
     SEEN.clear()
     consumer = build_consumer_with_retry(
         IN_TOPIC,
@@ -775,8 +812,8 @@ def main():
     tracker = CommitTracker(consumer)
     pending_coalesce: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     last_enqueued_by_user: Dict[str, float] = {}
-    recent_llm_enqueues: deque = deque()
-    recent_fast_llm_enqueues: deque = deque()
+    recent_llm_enqueues = budget(POLICY.rate_mode, MAX_LLM_REQUESTS_PER_SEC)
+    recent_fast_llm_enqueues = budget(POLICY.rate_mode, MAX_FAST_LLM_REQUESTS_PER_SEC)
 
     queue_metrics_interval_sec = float(
         os.getenv("QUEUE_METRICS_INTERVAL_SEC", "1.0")
@@ -794,7 +831,7 @@ def main():
         f"max_fast_llm_requests_per_sec={MAX_FAST_LLM_REQUESTS_PER_SEC} "
         f"scheduler_version={SCHEDULER_VERSION} "
         f"force_route={FORCE_ROUTE or 'hybrid'} "
-        f"disable_load_control={DISABLE_LOAD_CONTROL}",
+        f"disable_load_control={DISABLE_LOAD_CONTROL} policy={POLICY}",
         flush=True,
     )
 
@@ -853,6 +890,9 @@ def main():
                         "offset": msg.offset,
                         "key": key,
                         "semantic_event": semantic_event,
+                        "arrived_at": time.time(),
+                        "arrived_mono": time.monotonic(),
+                        "arrival_epoch_ms": int(time.time()*1000),
                         "flush_at": time.time() + COALESCE_SEC,
                     }
 
@@ -864,11 +904,16 @@ def main():
                         tracker.commit_contiguous()
                         continue
                     SEEN.add(eid)
+                    coalesce_key = POLICY.key(coalesce_key, semantic_event)
                     bypass = build_bypass_output(semantic_event)
                     if bypass is not None:
+                        entry['initial_route']=entry['preferred_route']='bypass_rule'
+                        entry['queue_wait_ms']=round(max(0,time.monotonic()-entry['arrived_mono'])*1000,3)
                         emit_reasoning_event(producer, tracker, entry, bypass, tag="bypass_rule")
                         continue
 
+                    entry['initial_score']=compute_priority_score(semantic_event,evidence_weight=POLICY.evidence_weight)
+                    entry['initial_route']=choose_route_with_score(semantic_event,entry['initial_score'])
                     if DISABLE_LOAD_CONTROL:
                         score = compute_priority_score(
                             semantic_event,
