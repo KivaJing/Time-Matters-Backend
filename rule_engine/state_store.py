@@ -135,3 +135,23 @@ class StateStore:
             return True
 
         return (time.time() - last_time) >= ttl
+
+class ConfirmedStateStore(StateStore):
+    """One run/user, ordered confirmed windows only; preserve legacy rule API."""
+    def __init__(self, config, run_id, user_id, advance_ms):
+        super().__init__(config)
+        self.group = (run_id, user_id)
+        self.advance_ms = advance_ms
+        self.last_start = None
+
+    def add_history(self, user_id, event):
+        if (event['run_id'], user_id) != self.group or event['user_id'] != user_id:
+            raise ValueError('Confirmed history group mismatch')
+        start = int(event['window_start_ms'])
+        if self.last_start is not None:
+            if start <= self.last_start:
+                raise ValueError('Confirmed history ordering violation')
+            if start - self.last_start != self.advance_ms:
+                self.history.pop(user_id, None)
+        super().add_history(user_id, event)
+        self.last_start = start

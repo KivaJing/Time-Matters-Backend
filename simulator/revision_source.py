@@ -1,0 +1,110 @@
+"""Finite, single-owner source with ACKed per-user progress. Real interleaved sends.
+Not a distributed producer protocol. The actual event timestamp is emission time;
+planned schedule is retained separately so lateness of the generator is visible.
+"""
+import heapq
+import os
+import random
+import time
+from collections import defaultdict
+from revision_runtime import (canonical, fingerprint, upstream_scope,
+                              source_prefix_next, progress_marker, write_json_atomic)
+
+
+def coverage_state(index, step):
+    """Controlled trajectories, not sampled clinical observations."""
+    s = dict(craving=2, stress=2, motivation=8, self_efficacy=8,
+             strategy_use=3, receptivity=1, is_moving=0, in_meeting=0, location_type='home')
+    # Start with baseline, transition to risk in step 3. Rising cases deliberately
+    # use a steeper and longer trajectory than legacy mixed_risk; thresholds unchanged.
+    if step >= 3:
+        if index == 0: s['receptivity'] = 0
+        elif index == 1: s.update(craving=9, stress=9, motivation=2, self_efficacy=2)
+        elif index == 2: s['stress'] = min(9, 2+2*(step-2))
+        elif index == 3: s['craving'] = min(9, 2+2*(step-2))
+        elif index == 4: s['craving'] = 9
+        elif index == 5: s['craving'] = 8 if step <= 5 else 2
+        elif index == 6: s['stress'] = 8
+        elif index == 7: s['motivation'] = 3
+        elif index == 8: s['self_efficacy'] = 3
+    return ('baseline' if step < 3 else 'coverage_R'+str(index)), s
+
+
+def schedule(users, steps, interval, jitter, seed, offsets):
+    if users < 1 or steps < 1 or interval <= 0 or not 0 <= jitter < interval/2:
+        raise ValueError('Invalid source schedule')
+    plan=[]
+    for u in range(users):
+        rng=random.Random(seed*1000003+u)
+        offset=rng.uniform(0, interval) if offsets else 0.
+        for step in range(steps):
+            delay=offset+step*interval+(rng.uniform(-jitter,jitter) if step else 0.)
+            plan.append((delay,u,step))
+    return sorted(plan)
+
+
+def send_ack(producer, topic, key, value):
+    acks=[]; errors=[]
+    def callback(err,msg):
+        if err: errors.append(str(err))
+        else: acks.append((msg.topic(),msg.partition(),msg.offset()))
+    producer.produce(topic,key=key,value=value,partition=0,on_delivery=callback)
+    remaining=producer.flush(15)
+    if remaining or errors or len(acks)!=1 or acks[0][:2]!=(topic,0):
+        raise RuntimeError('Unconfirmed Kafka write '+repr((topic,remaining,errors,acks)))
+    return acks[0][2]
+
+
+def run_source(make_event, mixed_risk_state, stable_seed):
+    from confluent_kafka import Producer
+    tag,work,topics=upstream_scope()
+    # Never resume a partially completed source session: no recovery protocol.
+    report_path=work/'source.json'
+    if report_path.exists(): raise ValueError('Refusing source restart')
+    users=int(os.environ['REVISION_USERS']); steps=int(os.environ['REVISION_STEPS'])
+    interval=float(os.environ['REVISION_INTERVAL_SEC']); jitter=float(os.environ['REVISION_JITTER_SEC'])
+    seed=int(os.environ['BASE_SEED']); offsets=os.environ['REVISION_OFFSETS']=='1'
+    mode=os.environ['REVISION_MODE']; every=int(os.environ.get('REVISION_FENCE_EVERY','1'))
+    if mode not in ('coverage','mixed_risk') or (mode=='coverage' and users!=9) or every<1:
+        raise ValueError('Invalid revision source mode/fence frequency')
+    plan=schedule(users,steps,interval,jitter,seed,offsets)
+    report=dict(pass_=False,scope='SINGLE_OWNER_INTERLEAVED_SOURCE',raw=[],markers=[],
+                users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode)
+    write_json_atomic(report_path,report)
+    p=Producer({'bootstrap.servers':os.environ['BOOTSTRAP'],'acks':'all',
+                'enable.idempotence':True,'message.timeout.ms':12000,'linger.ms':0})
+    counts=defaultdict(int); hashes=defaultdict(str); previous=defaultdict(lambda:None)
+    last_time={}; last_scenario={}; onset={}; rngs={i:random.Random(stable_seed('user_'+str(i+1),seed)) for i in range(users)}
+    start=time.monotonic(); epoch=time.time_ns()//1_000_000
+    def marker(user, terminal=False):
+        safe=last_time[user]+30001 if terminal else last_time[user]
+        m=progress_marker(tag,user,counts[user],hashes[user],previous[user],safe,terminal,time.time_ns()//1_000_000)
+        off=send_ack(p,topics['progress'],user.encode(),canonical(m))
+        previous[user]=m['marker_id']; report['markers'].append({'offset':off,'value':m,'ack_epoch_ms':time.time_ns()//1_000_000})
+    try:
+        for delay,i,step in plan:
+            time.sleep(max(0,start+delay-time.monotonic()))
+            user='user_'+str(i+1)
+            scenario,state=coverage_state(i,step) if mode=='coverage' else mixed_risk_state(step,rngs[i])
+            e=make_event(user,state,scenario,step)
+            ts=e['timestamp']
+            if ts<=last_time.get(user,-1): raise RuntimeError('Non-increasing source event time')
+            if last_scenario.get(user)!=scenario: onset[user]=ts
+            last_scenario[user]=scenario
+            e.update(run_id=tag,source_seq=step,scenario_onset_ms=onset[user],
+                     planned_emit_ms=epoch+round(delay*1000),
+                     event_id=fingerprint([tag,user,step]))
+            key=user.encode(); value=canonical(e); off=send_ack(p,topics['raw'],key,value)
+            if off!=len(report['raw']): raise RuntimeError('Raw offset discontinuity')
+            hashes[user]=source_prefix_next(hashes[user],off,key,value); counts[user]+=1; last_time[user]=ts
+            report['raw'].append({'offset':off,'value':e,'ack_epoch_ms':time.time_ns()//1_000_000})
+            if counts[user]%every==0 or step==steps-1: marker(user)
+            if step==steps-1: marker(user,True)
+            # Keep partial evidence, including ACKs, if later processing fails.
+            write_json_atomic(report_path,report)
+        report['pass_']=True
+    except BaseException as e:
+        report['error']=repr(e); raise
+    finally:
+        write_json_atomic(report_path,report)
+    print('REVISION_SOURCE_COMPLETE',len(report['raw']),len(report['markers']),flush=True)

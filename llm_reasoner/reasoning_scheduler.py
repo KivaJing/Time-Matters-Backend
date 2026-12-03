@@ -763,6 +763,15 @@ def main():
         acks="all",
     )
 
+    if os.getenv('REVISION_REQUIRE_EMPTY_START') == '1':
+        deadline = time.monotonic() + 45
+        while not consumer.assignment():
+            if consumer.poll(timeout_ms=300):
+                raise RuntimeError('Unexpected scheduler input before readiness')
+            if time.monotonic() > deadline:
+                raise RuntimeError('Scheduler consumer assignment timeout')
+        print('REVISION_SCHEDULER_READY', flush=True)
+
     tracker = CommitTracker(consumer)
     pending_coalesce: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     last_enqueued_by_user: Dict[str, float] = {}

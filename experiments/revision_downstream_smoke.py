@@ -28,7 +28,7 @@ def load_report(path):
     assert len(events)==len({e['semantic_event_id'] for e in events})==7
     return events
 
-def reconcile(report):
+def reconcile(report, require_replay=True):
     records={k:[r['value'] for r in v] for k,v in report['records'].items()}
     expected={e['semantic_event_id']:e for e in report['input']}
     def index(rows,key):
@@ -62,17 +62,20 @@ def reconcile(report):
             o='BACKEND_ACTION_COMPLETED'
         else: assert e not in reason
         final[e]=o
-    r0=next(e for e,x in expected.items() if x['rule_id']=='R0')
-    assert actions[r0]['action']=='SUPPRESS_INTERVENTION'
-    assert any(expected[e]['rule_id']=='R2' for e in actions)
-    assert records['fast'] and not records['full']
+    if require_replay:
+        r0=next(e for e,x in expected.items() if x['rule_id']=='R0')
+        assert actions[r0]['action']=='SUPPRESS_INTERVENTION'
+        assert any(expected[e]['rule_id']=='R2' for e in actions)
+        assert records['fast'] and not records['full']
     assert not any(x['outcome']=='REJECTED' for x in audit.values())
     report['final_outcomes']=dict(Counter(final.values())); report['final_by_id']=final
     report['reasoner_outcomes']=dict(Counter(x['outcome'] for x in r_a.values()))
     report['actions']=dict(Counter(x['action'] for x in actions.values()))
-    report['real_fast_success']=any(x['outcome']=='REASONING_COMPLETED' for x in r_a.values())
+    report['real_fast_success']=any(r_a[x['semantic_event_id']]['outcome']=='REASONING_COMPLETED' for x in records['fast'])
+    report['real_full_success']=any(r_a[x['semantic_event_id']]['outcome']=='REASONING_COMPLETED' for x in records['full'])
     report['accounting_pass']=True
-    assert report['real_fast_success'], 'Accounting passed, but no successful Fast LLM result (inspect fallback/expiry)'
+    if require_replay:
+        assert report['real_fast_success'], 'Accounting passed, but no successful Fast LLM result (inspect fallback/expiry)'
     model_results = [x for x in records['reasoning'] if x['semantic_event_id'] in req]
     for x in model_results:
         m = x['model_output_audit']

@@ -174,3 +174,35 @@ def attach_model_audit(out, audit, role):
                                  'normalization_changes': changes,
                                  'contract': role + '-legacy-prompt-strict-v1'}
     return out
+
+
+def upstream_scope(env=None):
+    """Derive all upstream names from the isolated tag, never from legacy env."""
+    env = os.environ if env is None else env
+    tag = env.get('REVISION_RUN_TAG', '')
+    work = Path(env.get('REVISION_WORK_DIR', '')).resolve()
+    if not re.fullmatch(r'rev_[a-f0-9]{12}', tag) or not work.is_dir() or work.name != tag:
+        raise ValueError('Unsafe revision upstream scope')
+    return tag, work, {k: tag + '_' + k for k in ('raw', 'progress', 'changes', 'input')}
+
+
+def source_prefix_next(previous, offset, key, value):
+    """Hash the actual serialized record and its single-partition position."""
+    return fingerprint([previous, 0, offset, hashlib.sha256(key).hexdigest(),
+                        hashlib.sha256(value).hexdigest()])
+
+
+def progress_marker(tag, user, count, prefix, previous, safe_time_ms, terminal, now_ms):
+    marker = dict(protocol='rev-source-progress-v1', raw_topic=tag+'_raw',
+                  run_id=tag, user_id=user, count=count, prefix_sha256=prefix,
+                  previous_marker_id=previous, safe_time_ms=safe_time_ms,
+                  terminal=terminal, marker_emitted_at_ms=now_ms)
+    marker['marker_id'] = fingerprint(marker)
+    return marker
+
+
+def write_json_atomic(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_bytes(canonical(data))
+    tmp.replace(path)

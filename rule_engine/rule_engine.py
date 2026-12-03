@@ -10,8 +10,12 @@ from typing import Dict, Any, List
 from kafka import KafkaConsumer, KafkaProducer
 from kafka.errors import NoBrokersAvailable, KafkaError
 
-from rules import evaluate_rules
-from state_store import StateStore
+if __package__:
+    from .rules import evaluate_rules
+    from .state_store import StateStore
+else:
+    from rules import evaluate_rules
+    from state_store import StateStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -259,4 +263,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.getenv("REVISION_RUN_TAG"):
+        if not __package__:
+            raise RuntimeError("Run revision as python -m rule_engine.rule_engine")
+        from .confirmed_pipeline import run_service
+        run_service(build_semantic_event)
+    else:
+        main()

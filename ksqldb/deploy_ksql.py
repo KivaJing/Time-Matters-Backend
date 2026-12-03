@@ -164,6 +164,45 @@ def build_sql(cfg: dict) -> str:
     )
 
 
+def build_revision_sql(cfg, tag):
+    """Fresh single-partition CEP query; never DROP a legacy table/topic."""
+    import re
+    if not re.fullmatch(r'rev_[a-f0-9]{12}', tag):
+        raise ValueError('Unsafe revision CEP tag')
+    r = cfg['revision']
+    if r != {'window_size_sec':25, 'window_advance_sec':5, 'grace_sec':5,
+             'min_events':1, 'partitions':1}:
+        raise ValueError('Unsupported revision CEP configuration')
+    stream = tag.upper() + '_S'
+    table = tag.upper() + '_T'
+    template = SQL_TEMPLATE.replace('CREATE STREAM IF NOT EXISTS raw_state_events',
+                                    'CREATE STREAM ' + stream)
+    template = template.replace('FROM raw_state_events', 'FROM ' + stream)
+    template = template.replace('PARTITIONS=3', 'PARTITIONS=1')
+    template = template.replace('ADVANCE BY {window_advance_sec} SECONDS)',
+                                'ADVANCE BY {window_advance_sec} SECONDS, GRACE PERIOD 5 SECONDS)')
+    sql = template.format(auto_offset_reset='earliest', cache_max_bytes_buffering=0,
+                          processing_guarantee='at_least_once', commit_interval_ms=50,
+                          raw_topic=tag+'_raw', out_table=table, out_topic=tag+'_changes',
+                          window_size_sec=25, window_advance_sec=5, min_events=1, drop_stmt='')
+    return sql, stream, table
+
+
+def deploy_revision(cfg, tag, url):
+    sql, stream, table = build_revision_sql(cfg, tag)
+    resp = http_post_json(url.rstrip('/')+'/ksql', {'ksql':sql, 'streamsProperties':{}}, timeout_sec=60)
+    if not isinstance(resp, list):
+        raise RuntimeError('Invalid ksqlDB response: '+repr(resp))
+    for entry in resp:
+        status = entry.get('commandStatus', {})
+        if entry.get('@type') in ('error','error_message') or (status and status.get('status') not in ('SUCCESS','QUEUED')):
+            raise RuntimeError('ksqlDB DDL failure: '+repr(entry))
+    ids = [e['commandStatus']['queryId'] for e in resp if e.get('commandStatus',{}).get('queryId')]
+    if len(ids) != 1:
+        raise RuntimeError('Expected one persistent query ID: '+repr(resp))
+    return {'sql':sql,'stream':stream,'table':table,'query_id':ids[0],'ddl_response':resp}
+
+
 def main():
     cfg_path = sys.argv[1] if len(sys.argv) > 1 else "ksql_config.json"
     cfg = load_config(cfg_path)

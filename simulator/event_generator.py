@@ -6,7 +6,6 @@ import random
 import os
 import threading
 import hashlib
-from confluent_kafka import Producer
 
 BOOTSTRAP_SERVERS = os.getenv("BOOTSTRAP_SERVERS", "localhost:9092")
 TOPIC = os.getenv("TOPIC", "raw_state_events")
@@ -26,12 +25,7 @@ EMIT_INTERVAL_SEC = float(os.getenv("EMIT_INTERVAL_SEC", str(SIM_MINUTE_SEC * EM
 BASE_SEED = int(os.getenv("BASE_SEED", "42"))
 VERBOSE = os.getenv("VERBOSE", "0") == "1"
 
-producer = Producer({
-    "bootstrap.servers": BOOTSTRAP_SERVERS,
-    "linger.ms": 20,
-    "batch.num.messages": 10000,
-    "acks": "1",
-})
+producer = None
 
 sent_count = 0
 sent_lock = threading.Lock()
@@ -217,6 +211,10 @@ def stats_printer(stop_time: float):
 
 
 def main():
+    global producer
+    from confluent_kafka import Producer
+    producer = Producer({"bootstrap.servers": BOOTSTRAP_SERVERS, "linger.ms": 20,
+                         "batch.num.messages": 10000, "acks": "1"})
     users = [f"user_{i+1}" for i in range(NUM_USERS)]
     stop_time = time.time() + DURATION_SEC
 
@@ -246,4 +244,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.getenv("REVISION_RUN_TAG"):
+        if not __package__:
+            raise RuntimeError("Run revision as python -m simulator.event_generator")
+        from .revision_source import run_source
+        run_source(make_event, mixed_risk_state, stable_seed)
+    else:
+        main()
