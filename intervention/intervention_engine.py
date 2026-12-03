@@ -3,7 +3,20 @@ import json
 import os
 import time
 from kafka import KafkaConsumer, KafkaProducer
+from kafka.structs import TopicPartition, OffsetAndMetadata
 from kafka.errors import NoBrokersAvailable, KafkaError
+
+
+from revision_runtime import audit_id, validate_service_scope
+
+P2_LINEAGE = ('semantic_event_id','source_window_id','fence_marker_id','source_prefix_sha256','run_id','user_id','request_id','priority_score')
+def p2_lineage(e):
+    return {k:e.get(k) for k in P2_LINEAGE}
+def p2_audit(producer, e, outcome, partition, offset, **extra):
+    record = dict(p2_lineage(e), outcome=outcome, input_topic=IN_TOPIC, input_partition=partition, input_offset=offset,
+                  audit_event_id=audit_id(IN_TOPIC, partition, offset, outcome),
+                  audit_ts_ms=int(time.time()*1000), **extra)
+    producer.send(os.environ['P2_DOWNSTREAM_AUDIT'], key=e['user_id'], value=record).get(timeout=10)
 
 BOOTSTRAP = os.getenv("BOOTSTRAP", "localhost:9092")
 IN_TOPIC = os.getenv("IN_TOPIC", "reasoning_events")
@@ -109,6 +122,7 @@ def decide_action(evt: dict) -> dict:
 
 
 def main():
+    validate_service_scope('intervention')
     consumer = build_consumer_with_retry(
         IN_TOPIC,
         bootstrap_servers=BOOTSTRAP,
@@ -116,7 +130,7 @@ def main():
         enable_auto_commit=False,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
         key_deserializer=lambda k: k.decode("utf-8") if k else None,
-        auto_offset_reset="latest",
+        auto_offset_reset="earliest",
     )
 
     producer = build_producer_with_retry(
@@ -130,6 +144,14 @@ def main():
 
     print(f"[intervention_engine] started bootstrap={BOOTSTRAP} consuming={IN_TOPIC} producing={OUT_TOPIC}", flush=True)
 
+    deadline = time.monotonic() + 45
+    while not consumer.assignment():
+        if consumer.poll(timeout_ms=300):
+            raise RuntimeError('Unexpected input before readiness')
+        if time.monotonic() > deadline:
+            raise RuntimeError('Consumer assignment timeout')
+    print('P2_CONSUMER_READY', flush=True)
+
     try:
         while True:
             records = consumer.poll(timeout_ms=1000, max_records=100)
@@ -142,19 +164,27 @@ def main():
                         evt = msg.value
                         key = msg.key or ""
                         out = decide_action(evt)
+                        out.update(p2_lineage(evt))
+                        out['reasoning_event_id'] = evt['reasoning_event_id']
+                        out['intervention_event_id'] = 'p2-intervention:' + evt['reasoning_event_id']
                         fut = producer.send(OUT_TOPIC, key=key, value=out)
                         fut.get(timeout=10)
-                        consumer.commit()
+                        p2_audit(producer, evt, 'BACKEND_ACTION_COMPLETED', msg.partition, msg.offset, reasoning_event_id=out['reasoning_event_id'], intervention_event_id=out['intervention_event_id'], action=out['action'])
+                        try:
+                            om = OffsetAndMetadata(msg.offset+1, '', -1)
+                        except TypeError:
+                            om = OffsetAndMetadata(msg.offset+1, '')
+                        consumer.commit(offsets={TopicPartition(msg.topic,msg.partition):om})
                         print(
                             f"[intervention_engine] emitted intervention_event user_id={out.get('user_id')} action={out.get('action')} suppression_reason={out.get('suppression_reason')}",
                             flush=True,
                         )
                     except KafkaError as e:
                         print("[intervention_engine] KAFKA ERROR:", repr(e))
-                        time.sleep(1)
+                        raise
                     except Exception as e:
                         print("[intervention_engine] ERROR:", repr(e))
-                        time.sleep(0.2)
+                        raise
 
     except KeyboardInterrupt:
         print("[intervention_engine] stopping (KeyboardInterrupt)")

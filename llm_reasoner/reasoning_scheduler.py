@@ -12,6 +12,19 @@ from kafka.structs import TopicPartition, OffsetAndMetadata
 from kafka.errors import NoBrokersAvailable
 
 
+from revision_runtime import LINEAGE, admission_error, audit_id, read_registry, validate_service_scope
+
+SEEN = set()
+AUDIT_TOPIC = os.getenv('P2_AUDIT_TOPIC')
+def lineage(e): return {k:e.get(k) for k in LINEAGE}
+def audit(producer, entry, outcome, **extra):
+    e=entry['semantic_event']
+    record = {**lineage(e), 'outcome': outcome, 'input_topic': entry['topic'],
+              'input_partition': entry['partition'], 'input_offset': entry['offset'],
+              'audit_event_id': audit_id(entry['topic'], entry['partition'], entry['offset'], outcome),
+              'audit_ts_ms': int(time.time()*1000), **extra}
+    producer.send(AUDIT_TOPIC,key=entry['key'],value=record).get(timeout=10)
+
 BOOTSTRAP = os.getenv("BOOTSTRAP", "localhost:9092")
 
 IN_TOPIC = os.getenv("IN_TOPIC", "semantic_events")
@@ -375,7 +388,7 @@ def build_rule_based_reasoning_output(semantic_event: Dict[str, Any]) -> Dict[st
 def build_request_payload(semantic_event: Dict[str, Any], route: str) -> Dict[str, Any]:
     now_ms = int(time.time() * 1000)
     payload = dict(semantic_event)
-    payload["request_id"] = f"{semantic_event.get('user_id')}:{now_ms}"
+    payload["request_id"] = "p2-request:" + semantic_event["semantic_event_id"]
     payload["scheduler_ts_ms"] = now_ms
     payload["scheduler_version"] = SCHEDULER_VERSION
     payload["reasoning_route"] = route
@@ -530,9 +543,13 @@ def emit_reasoning_event(
     out: Dict[str, Any],
     tag: str,
 ) -> None:
+    out.update(lineage(entry['semantic_event']))
+    out['reasoning_event_id'] = 'p2-reasoning:' + out['semantic_event_id']
+    out['priority_score'] = entry.get('priority_score')
     send_future = producer.send(OUT_REASONING_TOPIC, key=entry["key"], value=out)
     send_future.get(timeout=10)
 
+    audit(producer, entry, 'RULE_COMPLETED', selected_route=tag, priority_score=entry.get('priority_score'), reasoning_event_id=out['reasoning_event_id'], decision=out.get('decision'))
     tracker.mark_done(entry["topic"], entry["partition"], entry["offset"])
     tracker.commit_contiguous()
 
@@ -550,10 +567,13 @@ def emit_dropped(
     entry: Dict[str, Any],
     dropped_event: Dict[str, Any],
 ) -> None:
+    dropped_event.update(lineage(entry['semantic_event']))
+    dropped_event['drop_event_id'] = 'rev-drop:' + dropped_event['semantic_event_id']
     if ENABLE_DROPPED_TOPIC:
         send_future = producer.send(OUT_DROPPED_TOPIC, key=entry["key"], value=dropped_event)
         send_future.get(timeout=10)
 
+    audit(producer, entry, 'DROPPED', reason=dropped_event.get('drop_reason'), priority_score=entry.get('priority_score'))
     tracker.mark_done(entry["topic"], entry["partition"], entry["offset"])
     tracker.commit_contiguous()
 
@@ -603,8 +623,10 @@ def _send_to_route(
             return
 
         request_payload = build_request_payload(semantic_event, route="llm")
+        request_payload['priority_score'] = entry.get('priority_score')
         send_future = producer.send(OUT_REQUEST_TOPIC, key=user_id, value=request_payload)
         send_future.get(timeout=10)
+        audit(producer, entry, 'DISPATCHED', selected_route='llm', request_id=request_payload['request_id'], priority_score=entry.get('priority_score'))
 
         now = time.time()
         last_enqueued_by_user[user_id] = now
@@ -632,8 +654,10 @@ def _send_to_route(
             return
 
         request_payload = build_request_payload(semantic_event, route="fast_llm")
+        request_payload['priority_score'] = entry.get('priority_score')
         send_future = producer.send(OUT_FAST_REQUEST_TOPIC, key=user_id, value=request_payload)
         send_future.get(timeout=10)
+        audit(producer, entry, 'DISPATCHED', selected_route='fast_llm', request_id=request_payload['request_id'], priority_score=entry.get('priority_score'))
 
         now = time.time()
         last_enqueued_by_user[user_id] = now
@@ -686,6 +710,7 @@ def flush_ready_coalesced(
         waiting_sec = max(0.0, now - entry["flush_at"] + COALESCE_SEC)
         score = compute_priority_score(semantic_event, waiting_sec=waiting_sec)
         route = choose_route_with_score(semantic_event, score)
+        entry["priority_score"] = score
         scored.append((score, route, key, entry))
 
     # high score first
@@ -716,6 +741,8 @@ def flush_ready_coalesced(
 
 
 def main():
+    validate_service_scope("scheduler")
+    SEEN.clear()
     consumer = build_consumer_with_retry(
         IN_TOPIC,
         bootstrap_servers=BOOTSTRAP,
@@ -723,7 +750,7 @@ def main():
         enable_auto_commit=False,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
         key_deserializer=lambda k: k.decode("utf-8") if k else None,
-        auto_offset_reset="latest",
+        auto_offset_reset="earliest",
         max_poll_records=200,
     )
 
@@ -820,6 +847,14 @@ def main():
                         "flush_at": time.time() + COALESCE_SEC,
                     }
 
+                    eid = semantic_event.get('semantic_event_id')
+                    error = admission_error(semantic_event, read_registry(os.environ['P2_REPLAY_ALLOWLIST']), SEEN)
+                    if error:
+                        audit(producer, entry, 'REJECTED', reason=error)
+                        tracker.mark_done(topic, partition, msg.offset)
+                        tracker.commit_contiguous()
+                        continue
+                    SEEN.add(eid)
                     bypass = build_bypass_output(semantic_event)
                     if bypass is not None:
                         emit_reasoning_event(producer, tracker, entry, bypass, tag="bypass_rule")
@@ -830,6 +865,7 @@ def main():
                             semantic_event,
                             waiting_sec=0.0,
                         )
+                        entry["priority_score"] = score
                         route = choose_route_with_score(
                             semantic_event,
                             score,
@@ -883,6 +919,7 @@ def main():
 
                     if coalesce_key in pending_coalesce:
                         old = pending_coalesce[coalesce_key]
+                        audit(producer, old, 'COALESCED', replaced_by_event_id=semantic_event['semantic_event_id'], reason='NEWER_SAME_KEY_EVENT')
                         tracker.mark_done(old["topic"], old["partition"], old["offset"])
                         pending_coalesce[coalesce_key] = entry
                         tracker.commit_contiguous()

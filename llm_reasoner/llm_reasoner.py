@@ -14,6 +14,18 @@ from kafka.structs import TopicPartition, OffsetAndMetadata
 from kafka.errors import NoBrokersAvailable, KafkaError
 
 
+
+from revision_runtime import audit_id, validate_service_scope, model_output_audit, attach_model_audit
+
+P2_LINEAGE = ('semantic_event_id','source_window_id','fence_marker_id','source_prefix_sha256','run_id','user_id','request_id','priority_score')
+def p2_lineage(e):
+    return {k:e.get(k) for k in P2_LINEAGE}
+def p2_audit(producer, e, outcome, partition, offset, **extra):
+    record = dict(p2_lineage(e), outcome=outcome, input_topic=IN_TOPIC, input_partition=partition, input_offset=offset,
+                  audit_event_id=audit_id(IN_TOPIC, partition, offset, outcome),
+                  audit_ts_ms=int(time.time()*1000), **extra)
+    producer.send(os.environ['P2_DOWNSTREAM_AUDIT'], key=e['user_id'], value=record).get(timeout=10)
+
 BOOTSTRAP = os.getenv("BOOTSTRAP", "localhost:9092")
 
 IN_TOPIC = os.getenv("IN_TOPIC", "reasoning_requests")
@@ -151,8 +163,9 @@ def extract_json_object(text: str) -> Dict[str, Any]:
     raise ValueError("No valid JSON object found in LLM response")
 
 
-def call_ollama(system: str, user: str) -> Tuple[Dict[str, Any], int, str | None]:
+def call_ollama(system: str, user: str) -> Tuple[Dict[str, Any], int, str | None, Dict[str, Any]]:
     t0 = time.time()
+    text = None
     try:
         payload = {
             "model": MODEL,
@@ -176,15 +189,15 @@ def call_ollama(system: str, user: str) -> Tuple[Dict[str, Any], int, str | None
         r.raise_for_status()
 
         data = r.json()
-        text = data["message"]["content"].strip()
+        text = data["message"]["content"]
         parsed = extract_json_object(text)
 
         llm_ms = int((time.time() - t0) * 1000)
-        return parsed, llm_ms, None
+        return parsed, llm_ms, None, model_output_audit('full', text, parsed, None)
 
     except Exception as e:
         llm_ms = int((time.time() - t0) * 1000)
-        return {}, llm_ms, repr(e)
+        return {}, llm_ms, repr(e), model_output_audit('full', text, None, repr(e))
 
 
 def normalize_result(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -273,6 +286,8 @@ def rationale_from_fields(semantic_type: str, severity: str, urgency: int, decis
 
 def build_output_base(request_event: Dict[str, Any], llm_ms: int) -> Dict[str, Any]:
     return {
+        **p2_lineage(request_event),
+        "reasoning_event_id": "p2-reasoning:" + request_event["semantic_event_id"],
         "run_id": request_event.get("run_id"),
         "user_id": request_event.get("user_id"),
         "window_start_ms": request_event.get("source_window_start_ms"),
@@ -345,7 +360,7 @@ def build_output_from_request_event(
 
 def process_request_event(request_event: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
     system, user = build_prompt(request_event)
-    result, llm_ms, err = call_ollama(system, user)
+    result, llm_ms, err, model_audit = call_ollama(system, user)
 
     if err:
         print(
@@ -354,10 +369,10 @@ def process_request_event(request_event: Dict[str, Any]) -> Tuple[Dict[str, Any]
             flush=True,
         )
         out = build_output_from_request_event(request_event, {}, llm_ms, err)
-        return out, "fallback"
+        return attach_model_audit(out, model_audit, 'full'), "fallback"
 
     out = build_output_from_request_event(request_event, result, llm_ms, None)
-    return out, "ok"
+    return attach_model_audit(out, model_audit, 'full'), "ok"
 
 
 class CommitTracker:
@@ -443,6 +458,7 @@ class LatestSeenTracker:
 
 
 def main():
+    validate_service_scope('full')
     wait_for_ollama()
 
     consumer = build_consumer_with_retry(
@@ -452,7 +468,7 @@ def main():
         enable_auto_commit=False,
         value_deserializer=lambda v: json.loads(v.decode("utf-8")),
         key_deserializer=lambda k: k.decode("utf-8") if k else None,
-        auto_offset_reset="latest",
+        auto_offset_reset="earliest",
         max_poll_records=MAX_INFLIGHT,
     )
 
@@ -478,6 +494,14 @@ def main():
     )
     print(f"[llm_reasoner] ollama_url={OLLAMA_URL}", flush=True)
 
+    deadline = time.monotonic() + 45
+    while not consumer.assignment():
+        if consumer.poll(timeout_ms=300):
+            raise RuntimeError('Unexpected input before readiness')
+        if time.monotonic() > deadline:
+            raise RuntimeError('Consumer assignment timeout')
+    print('P2_CONSUMER_READY', flush=True)
+
     try:
         while True:
             if len(inflight) < MAX_INFLIGHT:
@@ -501,6 +525,7 @@ def main():
                             try:
                                 scheduler_ts_ms = int(scheduler_ts_ms)
                             except Exception:
+                                p2_audit(producer, request_event, 'REQUEST_MALFORMED', partition, msg.offset)
                                 tracker.mark_done(topic, partition, msg.offset)
                                 tracker.commit_contiguous()
                                 print(
@@ -516,6 +541,7 @@ def main():
                             latest_seen.update_seen(user_id, scheduler_ts_ms)
 
                             if age_ms > MAX_REQUEST_AGE_MS:
+                                p2_audit(producer, request_event, 'REQUEST_EXPIRED', partition, msg.offset)
                                 tracker.mark_done(topic, partition, msg.offset)
                                 tracker.commit_contiguous()
                                 print(
@@ -527,6 +553,7 @@ def main():
                                 continue
 
                             if not latest_seen.is_latest(user_id, scheduler_ts_ms):
+                                p2_audit(producer, request_event, 'REQUEST_STALE', partition, msg.offset)
                                 tracker.mark_done(topic, partition, msg.offset)
                                 tracker.commit_contiguous()
                                 print(
@@ -575,6 +602,7 @@ def main():
 
                 try:
                     if not latest_seen.is_latest(user_id, scheduler_ts_ms):
+                        p2_audit(producer, request_event, "RESULT_SUPERSEDED", partition, offset)
                         tracker.mark_done(topic, partition, offset)
                         tracker.commit_contiguous()
                         print(
@@ -589,6 +617,7 @@ def main():
 
                     send_future = producer.send(OUT_TOPIC, key=key, value=out)
                     send_future.get(timeout=10)
+                    p2_audit(producer, request_event, 'REASONING_FALLBACK' if status == 'fallback' else 'REASONING_COMPLETED', partition, offset, reasoning_event_id=out['reasoning_event_id'], error=out.get('error'), llm_latency_ms=out.get('llm_latency_ms'), model_output_audit=out.get('model_output_audit'))
 
                     tracker.mark_done(topic, partition, offset)
                     tracker.commit_contiguous()
@@ -607,7 +636,7 @@ def main():
                         f"partition={partition} offset={offset} err={repr(e)}",
                         flush=True,
                     )
-                    time.sleep(1)
+                    raise
 
                 except Exception as e:
                     print(
@@ -615,7 +644,7 @@ def main():
                         f"partition={partition} offset={offset} err={repr(e)}",
                         flush=True,
                     )
-                    time.sleep(0.2)
+                    raise
 
     except KeyboardInterrupt:
         print("[llm_reasoner] stopping (KeyboardInterrupt)", flush=True)
@@ -629,12 +658,15 @@ def main():
                     if latest_seen.is_latest(meta["user_id"], meta["scheduler_ts_ms"]):
                         send_future = producer.send(OUT_TOPIC, key=meta["key"], value=out)
                         send_future.get(timeout=10)
+                        p2_audit(producer, meta['request_event'], 'REASONING_FALLBACK' if status == 'fallback' else 'REASONING_COMPLETED', meta['partition'], meta['offset'], reasoning_event_id=out['reasoning_event_id'], error=out.get('error'), llm_latency_ms=out.get('llm_latency_ms'), model_output_audit=out.get('model_output_audit'))
                         print(
                             f"[llm_reasoner] drained reasoning_event status={status} "
                             f"user_id={out.get('user_id')} partition={meta['partition']} offset={meta['offset']}",
                             flush=True,
                         )
 
+                    else:
+                        p2_audit(producer, meta['request_event'], 'RESULT_SUPERSEDED', meta['partition'], meta['offset'])
                     tracker.mark_done(meta["topic"], meta["partition"], meta["offset"])
 
                 except Exception as e:
