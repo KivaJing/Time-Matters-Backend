@@ -20,6 +20,8 @@ from revision_integrated_run import MAX_USERS, MAX_STEPS, MAX_RAW
 
 def profiles(suite):
     base=['--rate-mode','token_bucket','--full-rate','3','--fast-rate','4','--denial','drop']
+    if suite=='workload':
+        return {f'{mode}_{precision}':base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2','--precision',precision] for mode in ('mixed_risk','sustained_risk') for precision in ('integer','continuous')}
     if suite=='scaling':
         return {'hybrid_dynamic':base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2']}
     if suite=='core':
@@ -45,13 +47,15 @@ def plan(a):
         for users in loads:
             order=list(arms);random.Random(seed).shuffle(order)
             for name in order:
+                mode=name.rsplit('_',1)[0] if a.suite=='workload' else a.mode
                 args=[sys.executable,str(RUNNER),'--execute','--evaluation','--source-clock','planned','--publication-policy',publication,
-                      '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',a.mode,'--users',str(users),'--steps',str(a.steps),
-                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
+                      '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',mode,'--users',str(users),'--steps',str(a.steps),
+                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(getattr(a,'schedule_seed',2026) if a.suite=='workload' else seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
                       '--docker-project',getattr(a,'docker_project','kafka-cep-prototype'),'--resource-interval',str(getattr(a,'resource_interval',5))]
                 if getattr(a,'skip_external_resources',False):args+=['--skip-external-resources']
                 if a.synchronized:args+=['--synchronized']
                 args+=arms[name]
+                if a.suite=='workload':args+=['--behavior-seed',str(seed)]
                 result.append({'seed':seed,'users':users,'profile':name,'command':args})
     return result
 
@@ -76,10 +80,53 @@ def flatten(report,profile,seed):
                 external_sample_count=report.get('external_resources',{}).get('sample_count',0))
 
 
+
+STATE_FIELDS=('craving','stress','motivation','self_efficacy')
+
+
+def verify_precision_pair(left,right):
+    """Check actual ACKed raw values, not just claimed generator fingerprints."""
+    if {left['precision'],right['precision']}!={'integer','continuous'}:
+        raise ValueError('Expected one integer and one continuous arm')
+    a,b=(left,right) if left['precision']=='integer' else (right,left)
+    for key in ('mode','behavior_seed','latent_trajectory_sha256','planned_schedule_sha256'):
+        if a[key]!=b[key]:raise ValueError('Precision pair design mismatch: '+key)
+    if a['source_clock']!='planned' or b['source_clock']!='planned':
+        raise ValueError('Pair needs aligned planned event time')
+    def rows(source):
+        epoch=source['event_time_epoch_ms']
+        result=[]
+        for r in source['raw']:
+            v=dict(r['value'])
+            for k in ('run_id','event_id','sent_at_ms'):v.pop(k)
+            for k in ('timestamp','scenario_onset_ms','planned_emit_ms'):v[k]-=epoch
+            result.append((r['offset'],v))
+        return result
+    ar,br=rows(a),rows(b)
+    if len(ar)!=len(br) or len(ar)!=a['users']*a['steps'] or len(br)!=b['users']*b['steps']:
+        raise ValueError('Precision pair raw count mismatch')
+    changed=0;changed_fields={k:0 for k in STATE_FIELDS}
+    for (oa,x),(ob,y) in zip(ar,br):
+        if oa!=ob:raise ValueError('Precision pair offset mismatch')
+        if {k:v for k,v in x.items() if k not in STATE_FIELDS}!={k:v for k,v in y.items() if k not in STATE_FIELDS}:
+            raise ValueError('Precision pair non-numeric state or schedule mismatch')
+        different=False
+        for k in STATE_FIELDS:
+            if type(x[k]) is not int or type(y[k]) is not float or x[k]!=int(round(y[k])):
+                raise ValueError('Precision pair value not a rounded counterpart: '+k)
+            if x[k]!=y[k]:changed_fields[k]+=1;different=True
+        changed+=different
+    return dict(pass_=True,mode=a['mode'],behavior_seed=a['behavior_seed'],raw_rows=len(ar),changed_rows=changed,changed_fields=changed_fields,
+                latent_trajectory_sha256=a['latent_trajectory_sha256'],planned_schedule_sha256=a['planned_schedule_sha256'])
+
 def run(a,items):
     work=ROOT/'runs'/('matrix_'+uuid.uuid4().hex[:12]);work.mkdir(parents=True)
+    pair_sources={}; schedule_signatures={}
     path=work/'matrix.json';summary={'pass':False,'suite':a.suite,'scope':'LOAD_STRATIFIED_FULL_PIPELINE' if a.suite=='scaling' else 'MATCHED_LOGICAL_INPUT_FULL_PIPELINE_NOT_IDENTICAL_REAL_ARRIVAL_TIMES','arguments':vars(a),
                       'matrix_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'plan':items,'runs':[],'rows':[],'matched_signatures':{}}
+    if a.suite=='workload':
+        summary['scope']='FACTORIAL_SIMULATOR_PRECISION_ON_REVISED_LIVE_PIPELINE_WITH_MATCHED_PRECISION_PAIRS'
+        summary['precision_pairs']={}
     def save():
         tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(summary,indent=2,allow_nan=False));tmp.replace(path)
         paths=[str(work.relative_to(ROOT))]
@@ -117,11 +164,39 @@ def run(a,items):
             summary['source_hashes']=r['source_hashes']
             signature=r['evaluation_metrics']['matched_signatures'];seed=str(item['seed'])+':'+str(item['users'])
             if not signature:raise RuntimeError('No logical pairing signature')
-            prior=summary['matched_signatures'].setdefault(seed,signature)
             entry['matched_signatures']=signature
-            if signature!=prior:raise RuntimeError('Matched logical input/window/semantic signature mismatch; do not pool these arms')
-            entry['pass']=True;row=flatten(r,item['profile'],item['seed']);summary['rows'].append(row);save()
+            row=flatten(r,item['profile'],item['seed'])
+            if a.suite=='workload':
+                source=json.loads((rpath.parent/'source.json').read_text())
+                design=r['source_design'];mode=design['mode'];precision=design['precision']
+                if item['profile']!=f'{mode}_{precision}' or design['behavior_seed']!=item['seed']:
+                    raise RuntimeError('Unexpected workload arm')
+                if any(source[k]!=v for k,v in design.items()):raise RuntimeError('Source design/report mismatch')
+                schedule=design['planned_schedule_sha256']
+                if schedule_signatures.setdefault(seed,schedule)!=schedule:raise RuntimeError('Schedule mismatch across workload arms')
+                key=seed+':'+mode
+                if key in pair_sources:
+                    other=json.loads(pair_sources.pop(key).read_text())
+                    summary['precision_pairs'][key]=verify_precision_pair(other,source)
+                else:pair_sources[key]=rpath.parent/'source.json'
+                summary['matched_signatures'][seed+':'+item['profile']]=signature
+                entry['source_design']=design
+                cf=r['window_counterfactual']
+                row.update(mode=mode,precision=precision,behavior_seed=design['behavior_seed'],
+                           planned_schedule_sha256=schedule,latent_trajectory_sha256=design['latent_trajectory_sha256'])
+                for rule,counts in cf['rule_counts'].items():
+                    for field in ('first_seen_candidate','confirmed_candidate','first_seen_dominant','confirmed_dominant'):
+                        row[rule+'_'+field]=counts[field]
+                for rule,phase in (('R2','stress_rising'),('R3','craving_rising')):
+                    triples=[t for t in cf['latest_eligible_triples'] if t['rule']==rule and t['all_min2']]
+                    row[rule+'_eligible_min2']=len(triples)
+                    row[rule+'_within_target_episode_min2']=sum(t.get('within_episode',False) and t.get('member_scenarios')==[phase] for t in triples)
+            else:
+                prior=summary['matched_signatures'].setdefault(seed,signature)
+                if signature!=prior:raise RuntimeError('Matched logical input/window/semantic signature mismatch; do not pool these arms')
+            entry['pass']=True;summary['rows'].append(row);save()
             print('MATRIX_RUN_PASS',json.dumps(row),flush=True)
+        if pair_sources:raise RuntimeError('Incomplete workload precision pair')
         summary['pass']=True
     except BaseException as e:
         summary['error']=repr(e);raise
@@ -131,16 +206,17 @@ def run(a,items):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling'),default='core')
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling','workload'),default='core')
     p.add_argument('--loads',type=int,nargs='+');p.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'));
     p.add_argument('--docker-project',default='kafka-cep-prototype');p.add_argument('--resource-interval',type=float,default=5);p.add_argument('--skip-external-resources',action='store_true');
+    p.add_argument('--schedule-seed',type=int,default=2026,help='fixed schedule seed for workload suite; --seeds are behavior seeds there')
     p.add_argument('--seeds',type=int,nargs='+',default=[42]);p.add_argument('--users',type=int,default=18);p.add_argument('--steps',type=int,default=12)
     p.add_argument('--interval',type=float,default=5);p.add_argument('--jitter',type=float,default=.1);p.add_argument('--synchronized',action='store_true')
-    p.add_argument('--mode',choices=('coverage','mixed_risk'),default='coverage');p.add_argument('--warmup',type=int,default=1);p.add_argument('--timeout',type=int,default=120)
+    p.add_argument('--mode',choices=('coverage','mixed_risk','sustained_risk'),default='coverage');p.add_argument('--warmup',type=int,default=1);p.add_argument('--timeout',type=int,default=120)
     p.add_argument('--bootstrap',default='localhost:9092');p.add_argument('--ksql-url',default='http://localhost:8088');a=p.parse_args()
     if not __debug__:p.error('Run without -O')
     loads=getattr(a,'loads',None) or ([10,50,100,200] if a.suite=='scaling' else [a.users])
-    if len(set(a.seeds))!=len(a.seeds) or len(set(loads))!=len(loads) or any(not 1<=n<=MAX_USERS or n*a.steps>MAX_RAW or (a.mode=='coverage' and n%9) for n in loads):p.error('Invalid unique seeds or bounded user count')
+    if len(set(a.seeds))!=len(a.seeds) or len(set(loads))!=len(loads) or any(not 1<=n<=MAX_USERS or n*a.steps>MAX_RAW or (a.suite!='workload' and a.mode=='coverage' and n%9) for n in loads):p.error('Invalid unique seeds or bounded user count')
     if a.suite!='scaling' and a.publication_policy=='state_change_ttl':p.error('Matched policy arms require all_matched_windows: wall-time TTL makes offered semantic counts runtime-dependent')
     if not 2<=a.resource_interval<=60:p.error('Invalid resource interval')
     if not 12<=a.steps<=MAX_STEPS or a.interval<1 or not 0<=a.jitter<a.interval/2 or not 0<=a.warmup<=3 or a.timeout<15:p.error('Invalid workload or warm-up')

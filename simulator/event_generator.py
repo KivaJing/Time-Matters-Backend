@@ -6,6 +6,7 @@ import random
 import os
 import threading
 import hashlib
+import math
 
 BOOTSTRAP_SERVERS = os.getenv("BOOTSTRAP_SERVERS", "localhost:9092")
 TOPIC = os.getenv("TOPIC", "raw_state_events")
@@ -45,7 +46,13 @@ def clamp(v: float, lo: int = 0, hi: int = 10) -> int:
     return max(lo, min(hi, int(round(v))))
 
 
-def make_event(user_id: str, state: dict, scenario: str, logical_step: int) -> dict:
+def make_event(user_id: str, state: dict, scenario: str, logical_step: int, *, precision="integer") -> dict:
+    if precision not in ("integer", "continuous"):
+        raise ValueError("Invalid state precision")
+    def quantize(v):
+        if type(v) not in (int, float) or not math.isfinite(v):
+            raise ValueError("Invalid simulated state")
+        return clamp(v) if precision == "integer" else max(0.0, min(10.0, float(v)))
     now_ms = int(time.time() * 1000)
     return {
         "event_id": str(uuid.uuid4()),
@@ -55,10 +62,10 @@ def make_event(user_id: str, state: dict, scenario: str, logical_step: int) -> d
         "event_type": "ema_state",
         "logical_step": logical_step,
         "logical_minutes_per_step": EMA_UPDATE_MINUTES,
-        "craving": clamp(state["craving"]),
-        "stress": clamp(state["stress"]),
-        "motivation": clamp(state["motivation"]),
-        "self_efficacy": clamp(state["self_efficacy"]),
+        "craving": quantize(state["craving"]),
+        "stress": quantize(state["stress"]),
+        "motivation": quantize(state["motivation"]),
+        "self_efficacy": quantize(state["self_efficacy"]),
         "strategy_use": int(state["strategy_use"]),  # 1=smoke, 2=do nothing, 3=regulate
         "receptivity": int(state["receptivity"]),    # 0/1
         "is_moving": int(state.get("is_moving", 0)),
@@ -248,6 +255,9 @@ if __name__ == "__main__":
         if not __package__:
             raise RuntimeError("Run revision as python -m simulator.event_generator")
         from .revision_source import run_source
-        run_source(make_event, mixed_risk_state, stable_seed)
+        run_source(make_event, mixed_risk_state, stable_seed,
+                   dict(baseline=baseline_state, stress_rising=stress_rising_state,
+                        craving_rising=craving_rising_state, relapse_risk=relapse_risk_state,
+                        low_motivation=low_motivation_state))
     else:
         main()

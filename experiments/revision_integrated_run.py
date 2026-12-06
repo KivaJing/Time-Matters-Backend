@@ -60,6 +60,9 @@ def configs(a,tag,work,topics):
                           MAX_LLM_REQUESTS_PER_SEC=str(a.full_rate),MAX_FAST_LLM_REQUESTS_PER_SEC=str(a.fast_rate),
                           FORCE_ROUTE=a.force_route)
     c['source']['REVISION_SOURCE_CLOCK']=a.source_clock
+    c['source']['REVISION_PRECISION']=getattr(a,'precision','integer')
+    c['upstream']['REVISION_PRECISION']=c['source']['REVISION_PRECISION']
+    c['source']['REVISION_BEHAVIOR_SEED']=str(a.seed if getattr(a,'behavior_seed',None) is None else a.behavior_seed)
     for r in c: c[r].update(base,GROUP_ID=tag+'_'+r)
     return c
 
@@ -151,9 +154,10 @@ def warmup_models(conf, repetitions):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--execute',action='store_true'); ap.add_argument('--bootstrap',default='localhost:9092'); ap.add_argument('--ksql-url',default='http://localhost:8088')
-    ap.add_argument('--mode',choices=('coverage','mixed_risk'),default='coverage');ap.add_argument('--users',type=int,default=9)
+    ap.add_argument('--mode',choices=('coverage','mixed_risk','sustained_risk'),default='coverage');ap.add_argument('--users',type=int,default=9)
     ap.add_argument('--steps',type=int,default=12);ap.add_argument('--interval',type=float,default=5.0);ap.add_argument('--jitter',type=float,default=0.1)
     ap.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'),default='all_matched_windows');
+    ap.add_argument('--precision',choices=('integer','continuous'),default='integer');ap.add_argument('--behavior-seed',type=int)
     ap.add_argument('--seed',type=int,default=42);ap.add_argument('--synchronized',action='store_true');ap.add_argument('--fence-every',type=int,default=1)
     ap.add_argument('--timeout',type=int,default=120,help='drain timeout after source process exits')
     ap.add_argument('--policy',choices=POLICIES,default='hybrid');ap.add_argument('--routing',choices=ROUTING_MODES,default='dynamic')
@@ -178,7 +182,7 @@ def main():
     hashes={p:sha(ROOT/p) for p in sorted(set(PATHS.values())|set(SUPPORT))}
     for p in hashes:
         if p.endswith('.py'): compile((ROOT/p).read_bytes(),p,'exec')
-    cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12)
+    cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12,a.precision)
     print('PLAN: actual source -> Kafka/ksqlDB -> confirmed rule engine -> real scheduler/fast/full/intervention; isolated topics',flush=True)
     print('WORKLOAD',json.dumps(dict(mode=a.mode,users=a.users,steps=a.steps,raw=len(plan),planned_span_sec=round(plan[-1][0],3),seed=a.seed)),flush=True)
     print('POLICY',json.dumps(dict(policy=a.policy,routing=a.routing,rate_mode=a.rate_mode,denial=a.denial,full_rate=a.full_rate,fast_rate=a.fast_rate,evidence_weight=a.evidence_weight,source_clock=a.source_clock,warmup=a.warmup)),flush=True)
@@ -246,7 +250,7 @@ def main():
         if set(topics.values()) & set(admin.list_topics()):raise RuntimeError('Topic collision')
         admin.create_topics([NewTopic(name,1,1,topic_configs={'cleanup.policy':'delete'}) for k,name in topics.items() if k!='changes'])
         admin.close();admin=None
-        report['cep']=deploy_revision(cfg,tag,a.ksql_url);query=report['cep']['query_id'];write_json_atomic(path,report)
+        report['cep']=deploy_revision(cfg,tag,a.ksql_url,a.precision);query=report['cep']['query_id'];write_json_atomic(path,report)
         end=time.monotonic()+90
         while True:
             show=http_post_json(a.ksql_url.rstrip('/')+'/ksql',{'ksql':'SHOW QUERIES;','streamsProperties':{}})
@@ -322,6 +326,7 @@ def main():
         report['upstream_counts']={k:len(up[k]) for k in ('raw','markers','changes','fences','window_ledger','generated')}
         report['publication_policy']=up['publication_policy'];report['window_outcomes']=up['window_outcomes'];report['input']=verify_upstream(source,up,report['records'],registry,a.users,a.steps)
         report['upstream_verified']=True
+        report['source_design']={k:source[k] for k in ('mode','precision','behavior_seed','latent_trajectory_sha256','planned_schedule_sha256')}
         marker_acks={r['value']['marker_id']:r['ack_epoch_ms'] for r in source['markers']}
         report['progress_latencies']=[{**r,'marker_ack_to_verified_ms':r['verified_at_ms']-marker_acks[r['marker_id']]} for r in up['fences']]
         reconcile(report,require_replay=False);verify_audit_links(report);coverage_summary(report,up,a.mode,require_paths=not a.evaluation)

@@ -58,10 +58,10 @@ def expected_windows(raw, size_ms=25000, advance_ms=5000):
             vals = [float(x[name]) for x in events]
             r[name + '_avg'] = sum(vals) / len(vals)
         r.update({
-            'motivation_min': min(int(x['motivation']) for x in events),
-            'self_efficacy_min': min(int(x['self_efficacy']) for x in events),
-            'craving_max': max(int(x['craving']) for x in events),
-            'stress_max': max(int(x['stress']) for x in events),
+            'motivation_min': min(x['motivation'] for x in events),
+            'self_efficacy_min': min(x['self_efficacy'] for x in events),
+            'craving_max': max(x['craving'] for x in events),
+            'stress_max': max(x['stress'] for x in events),
         })
         for name in LATEST_FIELDS:
             r['latest_' + name] = latest.get(name)
@@ -123,6 +123,6 @@ def aggregate_members(key, items):
            last_sent_at_ms=max(x['sent_at_ms'] for x in events))
     for name in NUMERIC_FIELDS:r[name+'_avg']=sum(float(x[name]) for x in events)/len(events)
     for name,op in (('motivation',min),('self_efficacy',min),('craving',max),('stress',max)):
-        r[name+('_min' if op is min else '_max')]=op(int(x[name]) for x in events)
+        r[name+('_min' if op is min else '_max')]=op(x[name] for x in events)
     for name in LATEST_FIELDS:r['latest_'+name]=events[-1].get(name)
     return r

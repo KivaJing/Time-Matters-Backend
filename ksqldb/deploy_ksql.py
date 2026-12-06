@@ -164,7 +164,7 @@ def build_sql(cfg: dict) -> str:
     )
 
 
-def build_revision_sql(cfg, tag):
+def build_revision_sql(cfg, tag, precision="integer"):
     """Fresh single-partition CEP query; never DROP a legacy table/topic."""
     import re
     if not re.fullmatch(r'rev_[a-f0-9]{12}', tag):
@@ -181,6 +181,10 @@ def build_revision_sql(cfg, tag):
     template = template.replace('PARTITIONS=3', 'PARTITIONS=1')
     template = template.replace('ADVANCE BY {window_advance_sec} SECONDS)',
                                 'ADVANCE BY {window_advance_sec} SECONDS, GRACE PERIOD 5 SECONDS)')
+    if precision not in ('integer','continuous'): raise ValueError('Invalid precision')
+    if precision=='continuous':
+        for field in ('craving','stress','motivation','self_efficacy'):
+            template=template.replace('  '+field+' INT,','  '+field+' DOUBLE,')
     sql = template.format(auto_offset_reset='earliest', cache_max_bytes_buffering=0,
                           processing_guarantee='at_least_once', commit_interval_ms=50,
                           raw_topic=tag+'_raw', out_table=table, out_topic=tag+'_changes',
@@ -188,8 +192,8 @@ def build_revision_sql(cfg, tag):
     return sql, stream, table
 
 
-def deploy_revision(cfg, tag, url):
-    sql, stream, table = build_revision_sql(cfg, tag)
+def deploy_revision(cfg, tag, url, precision="integer"):
+    sql, stream, table = build_revision_sql(cfg, tag, precision)
     resp = http_post_json(url.rstrip('/')+'/ksql', {'ksql':sql, 'streamsProperties':{}}, timeout_sec=60)
     if not isinstance(resp, list):
         raise RuntimeError('Invalid ksqlDB response: '+repr(resp))

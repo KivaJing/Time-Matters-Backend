@@ -4,6 +4,7 @@ compared with an independent fold before release. Not a general Kafka watermark.
 No automatic restart; an incomplete run is evidence of failure, not success.
 """
 import json
+import math
 import time
 import os
 from collections import defaultdict, deque, Counter
@@ -21,6 +22,8 @@ class ConfirmedPipeline:
         self.config_hash=fingerprint(config); cfg=config['confirmed_pipeline']
         self.size=cfg['window_size_ms']; self.advance=cfg['advance_ms']; self.grace=cfg['grace_ms']; self.minimum=cfg['min_event_count']
         self.publication_policy=cfg['publication_policy']
+        self.precision=cfg.get('state_precision','integer')
+        if self.precision not in ('integer','continuous'):raise ValueError('Unsupported state precision')
         if (self.size,self.advance,self.grace,self.minimum)!=(25000,5000,5000,2) or self.publication_policy not in ('all_matched_windows','state_change_ttl'):
             raise ValueError('Unsupported confirmed pipeline configuration')
         self.raw=defaultdict(list); self.hashes=defaultdict(list); self.raw_records=[]; self.ids=set()
@@ -44,7 +47,9 @@ class ConfirmedPipeline:
         if type(ts) is not int or ts<0 or type(e['sent_at_ms']) is not int or type(e['scenario_onset_ms']) is not int or e['scenario_onset_ms']>ts:
             raise ValueError('Invalid source timestamps')
         for field in ('craving','stress','motivation','self_efficacy'):
-            if type(e[field]) is not int or not 0<=e[field]<=10: raise ValueError('Invalid source state: '+field)
+            if (type(e[field]) not in ((int,) if self.precision=='integer' else (int,float))
+                    or not math.isfinite(e[field]) or not 0<=e[field]<=10):
+                raise ValueError('Invalid source state: '+field)
         if any(e.get(f) is None for f in LATEST_FIELDS): raise ValueError('Missing source context')
         prev=self.verified.get(u)
         if prev and (prev['terminal'] or ts<=prev['safe_time_ms']): raise ValueError('Raw violates previously verified fence')
@@ -206,6 +211,7 @@ def run_service(build_semantic):
     if report_path.exists(): raise ValueError('Refusing to restart non-durable confirmed service')
     config=json.loads((Path(__file__).parent/'config.json').read_text()); users=['user_'+str(i+1) for i in range(int(os.environ['REVISION_USERS']))]
     config['confirmed_pipeline']['publication_policy']=os.environ.get('REVISION_PUBLICATION_POLICY',config['confirmed_pipeline']['publication_policy'])
+    config['confirmed_pipeline']['state_precision']=os.environ.get('REVISION_PRECISION','integer')
     engine=ConfirmedPipeline(tag,users,config,build_semantic)
     write_json_atomic(report_path,engine.report())
     journal=DeltaJournal(work,'upstream',interval_sec=2)

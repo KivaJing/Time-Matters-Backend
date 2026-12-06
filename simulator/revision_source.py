@@ -43,6 +43,33 @@ def schedule(users, steps, interval, jitter, seed, offsets):
     return sorted(plan)
 
 
+def sustained_plan(steps, rng, generators):
+    """Synthetic heterogeneous episodes. Durations and intensity vary independently
+    of the detector; no rejection sampling or threshold-dependent selection.
+    Reuses legacy scenario functions, extending their time domain.
+    """
+    result=[]
+    # Persistent individual variation and episode-specific duration; baseline
+    # first, then randomly permuted risk episodes, then repeat with recovery.
+    bias={k:rng.uniform(-0.7,0.7) for k in ('craving','stress','motivation','self_efficacy')}
+    pace=rng.uniform(0.8,1.2)
+    while len(result)<steps:
+        risks=['stress_rising','craving_rising','relapse_risk','low_motivation']
+        rng.shuffle(risks)
+        for scenario in ['baseline']+risks:
+            duration=rng.randint(4,7) if scenario=='baseline' else rng.randint(6,10)
+            for j in range(duration):
+                fn=generators[scenario]
+                state=fn(rng) if scenario=='baseline' else fn((j+1)*pace,rng)
+                for k,v in bias.items():state[k]=max(0.,min(10.,state[k]+v))
+                # Context is independent of phase intensity. Preserve existing
+                # adverse context, add occasional non-receptive observations.
+                if rng.random()<0.08:state['receptivity']=0
+                result.append((scenario,state))
+                if len(result)==steps:return result
+    return result
+
+
 def send_ack(producer, topic, key, value):
     acks=[]; errors=[]
     def callback(err,msg):
@@ -55,7 +82,7 @@ def send_ack(producer, topic, key, value):
     return acks[0][2]
 
 
-def run_source(make_event, mixed_risk_state, stable_seed):
+def run_source(make_event, mixed_risk_state, stable_seed, generators):
     from confluent_kafka import Producer
     tag,work,topics=upstream_scope()
     # Never resume a partially completed source session: no recovery protocol.
@@ -64,14 +91,15 @@ def run_source(make_event, mixed_risk_state, stable_seed):
     users=int(os.environ['REVISION_USERS']); steps=int(os.environ['REVISION_STEPS'])
     interval=float(os.environ['REVISION_INTERVAL_SEC']); jitter=float(os.environ['REVISION_JITTER_SEC'])
     seed=int(os.environ['BASE_SEED']); offsets=os.environ['REVISION_OFFSETS']=='1'
-    mode=os.environ['REVISION_MODE']; every=int(os.environ.get('REVISION_FENCE_EVERY','1'))
+    mode=os.environ['REVISION_MODE']; precision=os.environ.get('REVISION_PRECISION','integer'); behavior_seed=int(os.environ.get('REVISION_BEHAVIOR_SEED',str(seed))); every=int(os.environ.get('REVISION_FENCE_EVERY','1'))
     clock=os.environ.get('REVISION_SOURCE_CLOCK','emission')
     if clock not in ('emission','planned'): raise ValueError('Invalid source clock')
-    if mode not in ('coverage','mixed_risk') or (mode=='coverage' and users%9!=0) or every<1:
+    if precision not in ('integer','continuous'): raise ValueError('Invalid precision')
+    if mode not in ('coverage','mixed_risk','sustained_risk') or (mode=='coverage' and users%9!=0) or every<1:
         raise ValueError('Invalid revision source mode/fence frequency')
     plan=schedule(users,steps,interval,jitter,seed,offsets)
     report=dict(pass_=False,scope='SINGLE_OWNER_INTERLEAVED_SOURCE',raw=[],markers=[],
-                users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode,source_clock=clock)
+                users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode,source_clock=clock,precision=precision,behavior_seed=behavior_seed)
     write_json_atomic(report_path,report)
     journal=DeltaJournal(work,'source',interval_sec=2)
     def checkpoint(force=False):
@@ -81,7 +109,17 @@ def run_source(make_event, mixed_risk_state, stable_seed):
     p=Producer({'bootstrap.servers':os.environ['BOOTSTRAP'],'acks':'all',
                 'enable.idempotence':True,'message.timeout.ms':12000,'linger.ms':0})
     counts=defaultdict(int); hashes=defaultdict(str); previous=defaultdict(lambda:None)
-    last_time={}; last_scenario={}; onset={}; rngs={i:random.Random(stable_seed('user_'+str(i+1),seed)) for i in range(users)}
+    last_time={}; last_scenario={}; onset={}; rngs={i:random.Random(stable_seed('user_'+str(i+1),behavior_seed)) for i in range(users)}
+    trajectories={}
+    for i in range(users):
+        if mode=='sustained_risk':
+            trajectories[i]=sustained_plan(steps,rngs[i],generators)
+        elif mode=='coverage':
+            trajectories[i]=[coverage_state(i%9,step) for step in range(steps)]
+        else:
+            trajectories[i]=[mixed_risk_state(step,rngs[i]) for step in range(steps)]
+    report['latent_trajectory_sha256']=fingerprint(trajectories)
+    report['planned_schedule_sha256']=fingerprint(plan)
     start=time.monotonic(); epoch=time.time_ns()//1_000_000
     if clock=='planned':
         # Align the synthetic event-time grid across independent matched runs.
@@ -99,8 +137,8 @@ def run_source(make_event, mixed_risk_state, stable_seed):
         for delay,i,step in plan:
             time.sleep(max(0,start+delay-time.monotonic()))
             user='user_'+str(i+1)
-            scenario,state=coverage_state(i%9,step) if mode=='coverage' else mixed_risk_state(step,rngs[i])
-            e=make_event(user,state,scenario,step)
+            scenario,state=trajectories[i][step]
+            e=make_event(user,state,scenario,step,precision=precision)
             if clock=='planned': e['timestamp']=epoch+round(delay*1000)
             ts=e['timestamp']
             if ts<=last_time.get(user,-1): raise RuntimeError('Non-increasing source event time')

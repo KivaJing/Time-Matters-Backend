@@ -57,7 +57,9 @@ def metrics(report, source, upstream, deadlines=(15000,30000,60000)):
     for row in source['raw']:
         e=row['value'];k=(e['user_id'],e['scenario_onset_ms'])
         if k not in episodes:
-            episodes[k]=dict(user_id=k[0],onset_event_ms=k[1],onset_sent_ms=e['sent_at_ms'],scenario=e['scenario'],semantic_ids=[],message_times=[],action_times=[])
+            episodes[k]=dict(user_id=k[0],onset_event_ms=k[1],onset_sent_ms=e['sent_at_ms'],scenario=e['scenario'],semantic_ids=[],message_times=[],action_times=[],raw_observations=0,receptive_not_in_meeting_observations=0)
+        episodes[k]['raw_observations']+=1
+        episodes[k]['receptive_not_in_meeting_observations']+=int(e.get('receptivity')==1 and e.get('in_meeting')==0)
     by_severity=defaultdict(Counter);by_trigger=defaultdict(lambda:defaultdict(list));rows=[]
     counts=Counter();route_changes=Counter()
     for eid,e in events.items():
@@ -115,6 +117,8 @@ def metrics(report, source, upstream, deadlines=(15000,30000,60000)):
                 drop_reason_counts=dict(Counter(v.get('reason') for v in rec['audit'] if v['outcome']=='DROPPED')),
                 by_confirmation_trigger={k:{m:distribution(v) for m,v in d.items()} for k,d in by_trigger.items()},
                 risk_episodes=opportunity_summary(risk),risk_episodes_by_scenario={s:opportunity_summary([e for e in risk if e['scenario']==s]) for s in counts},
+                risk_episodes_with_receptive_nonmeeting_observation=opportunity_summary([e for e in risk if e['receptive_not_in_meeting_observations']>0]),
+                risk_episodes_without_receptive_nonmeeting_observation=opportunity_summary([e for e in risk if e['receptive_not_in_meeting_observations']==0]),
                 episodes=list(episodes.values()),event_rows=rows,source_emission_span_sec=duration,
                 source_emission_lateness_ms=distribution(slip),matched_signatures=signatures(source,upstream,report['input']))
 
@@ -165,6 +169,7 @@ def first_seen_comparison(upstream, config):
     # the semantic minimum count; attribute their terminal window to source step.
     grouped=defaultdict(list);raw={r['offset']:r['value'] for r in upstream['raw']}
     for r in new.values():grouped[r['user_id']].append(r)
+    raw_by_id={v['event_id']:v for v in raw.values()}
     triples=[]
     for group in grouped.values():
         group.sort(key=lambda r:r['window_start_ms'])
@@ -174,9 +179,12 @@ def first_seen_comparison(upstream, config):
                 values=[r['aggregate'][field] for r in (a,b,c)]
                 if values[0]<values[1]<values[2] and values[2]-values[0]>=2:
                     context=raw[c['context_source_offset']]
+                    members=[raw_by_id[eid] for eid in set(a['source_event_ids']+b['source_event_ids']+c['source_event_ids'])]
+                    scenarios=sorted({v['scenario'] for v in members})
+                    same_episode=len({(v['scenario'],v['scenario_onset_ms']) for v in members})==1
                     triples.append(dict(rule=rule,user_id=c['user_id'],window_start_ms=c['window_start_ms'],values=values,
                                         event_counts=[r['event_count'] for r in (a,b,c)],all_min2=all(r['event_count']>=2 for r in (a,b,c)),
-                                        source_step=context['source_seq'],scenario=context['scenario']))
+                                        source_step=context['source_seq'],scenario=context['scenario'],within_episode=same_episode,member_scenarios=scenarios,member_steps=sorted({v['source_seq'] for v in members})))
     return dict(scope='ACTUAL_REVISION_CHANGELOG_COUNTERFACTUAL_NOT_LEGACY_RUNTIME_OR_EXTERNAL_TRUTH',
                 first_seen_evaluated=len(old),legacy_required_field_skips=missing,legacy_duplicate_skips=duplicates,
                 first_seen_event_count_distribution=dict(Counter(v['event_count'] for v in old.values())),
