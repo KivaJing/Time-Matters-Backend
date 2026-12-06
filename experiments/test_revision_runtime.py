@@ -113,7 +113,8 @@ class ModelTests(unittest.TestCase):
         out, status = mod.process_request_event(event())
         self.assertEqual(status, 'ok'); self.assertEqual(len(calls), 1)
         self.assertEqual(out['semantic_event_id'], 'event-1')
-        self.assertEqual(out['intervention_type'], 'craving_coping')  # do not silently repair model choices
+        self.assertEqual(out['intervention_type'], 'stress_regulation')
+        self.assertEqual(out['model_output_audit']['semantic_guard']['before']['intervention_type'], 'craving_coping')
         audit = out['model_output_audit']
         self.assertEqual(audit['raw_model_response'], raw)
         self.assertTrue(audit['parse_success']); self.assertTrue(audit['raw_schema_valid'])
@@ -123,7 +124,8 @@ class ModelTests(unittest.TestCase):
         raw = '```json\n{"urgency":75,"intervention_type":"stress_regulation"}\n```'
         mod, _ = load_service('llm_reasoner/fast_llm_reasoner.py', raw)
         out, status = mod.process_request_event(event())
-        self.assertEqual(status,'ok'); self.assertTrue(out['model_output_audit']['parse_success'])
+        self.assertEqual(status,'fallback'); self.assertTrue(out['model_output_audit']['parse_success'])
+        self.assertEqual(out['decision'], 'MONITOR')
         self.assertFalse(out['model_output_audit']['raw_schema_valid'])
         mod, _ = load_service('llm_reasoner/fast_llm_reasoner.py', 'invalid')
         out, status = mod.process_request_event(event())

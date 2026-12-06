@@ -7,7 +7,7 @@ import argparse, base64, hashlib, json, os, pathlib, signal, subprocess, sys, ti
 from collections import Counter
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from revision_runtime import register_events, audit_id
+from revision_runtime import register_events, audit_id, SEMANTIC_GUARD_VERSION, SEMANTIC_CATEGORIES
 PATHS = {'scheduler': 'llm_reasoner/reasoning_scheduler.py', 'fast': 'llm_reasoner/fast_llm_reasoner.py',
          'full': 'llm_reasoner/llm_reasoner.py', 'intervention': 'intervention/intervention_engine.py'}
 MODULES = {r: p.removesuffix('.py').replace('/', '.') for r, p in PATHS.items()}
@@ -77,13 +77,33 @@ def reconcile(report, require_replay=True):
     if require_replay:
         assert report['real_fast_success'], 'Accounting passed, but no successful Fast LLM result (inspect fallback/expiry)'
     model_results = [x for x in records['reasoning'] if x['semantic_event_id'] in req]
+    guard_counts = Counter()
     for x in model_results:
         m = x['model_output_audit']
         assert isinstance(m['parse_success'], bool) and isinstance(m['raw_schema_valid'], bool)
         assert m == r_a[x['semantic_event_id']]['model_output_audit']
         assert m['fallback_used'] == (r_a[x['semantic_event_id']]['outcome'] == 'REASONING_FALLBACK')
+        g = m['semantic_guard']
+        assert g['version'] == SEMANTIC_GUARD_VERSION
+        assert all(x[k] == v for k,v in g['after'].items())
+        assert g['changed'] == (g['before'] != g['after'])
+        if x['decision'] == 'INTERVENE':
+            assert x['urgency'] >= 60
+            assert {c.strip() for c in x['intervention_type'].split(',')} <= set(SEMANTIC_CATEGORIES.get(x['semantic_type'], ()))
+        else:
+            assert x['intervention_type'] == 'none'
+        guard_counts.update(g['reasons'])
+        if g['changed']: guard_counts['changed_outputs'] += 1
         if not m['fallback_used']:
             assert isinstance(m['raw_model_response'], str) and m['parse_success']
+    for e, v in actions.items():
+        assert v['intervention_type'] == reason[e]['intervention_type']
+        if v['action'] == 'SEND_COPING_MESSAGE':
+            categories = {c.strip() for c in v['intervention_type'].split(',')}
+            assert categories <= set(SEMANTIC_CATEGORIES.get(expected[e]['semantic_type'], ()))
+            assert v['message']
+    report['semantic_guard_version'] = SEMANTIC_GUARD_VERSION
+    report['semantic_guard_counts'] = dict(guard_counts)
     all_audits = records['audit'] + records['downstream']
     assert len({x['audit_event_id'] for x in all_audits}) == len(all_audits)
     for x in all_audits:

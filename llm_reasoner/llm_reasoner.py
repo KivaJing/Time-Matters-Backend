@@ -15,7 +15,7 @@ from kafka.errors import NoBrokersAvailable, KafkaError
 
 
 
-from revision_runtime import audit_id, validate_service_scope, model_output_audit, attach_model_audit
+from revision_runtime import audit_id, validate_service_scope, model_output_audit, attach_model_audit, guard_model_output
 
 P2_LINEAGE = ('semantic_event_id','source_window_id','fence_marker_id','source_prefix_sha256','run_id','user_id','request_id','priority_score')
 def p2_lineage(e):
@@ -369,10 +369,11 @@ def process_request_event(request_event: Dict[str, Any]) -> Tuple[Dict[str, Any]
             flush=True,
         )
         out = build_output_from_request_event(request_event, {}, llm_ms, err)
-        return attach_model_audit(out, model_audit, 'full'), "fallback"
+        return guard_model_output(out, request_event, model_audit, 'full')
 
-    out = build_output_from_request_event(request_event, result, llm_ms, None)
-    return attach_model_audit(out, model_audit, 'full'), "ok"
+    out = build_output_from_request_event(request_event, result if model_audit['raw_schema_valid'] else {}, llm_ms,
+                                          None if model_audit['raw_schema_valid'] else 'RAW_SCHEMA_REJECTED')
+    return guard_model_output(out, request_event, model_audit, 'full')
 
 
 class CommitTracker:

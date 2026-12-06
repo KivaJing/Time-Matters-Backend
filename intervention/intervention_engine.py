@@ -7,7 +7,7 @@ from kafka.structs import TopicPartition, OffsetAndMetadata
 from kafka.errors import NoBrokersAvailable, KafkaError
 
 
-from revision_runtime import audit_id, validate_service_scope
+from revision_runtime import audit_id, validate_service_scope, SEMANTIC_CATEGORIES
 
 P2_LINEAGE = ('semantic_event_id','source_window_id','fence_marker_id','source_prefix_sha256','run_id','user_id','request_id','priority_score')
 def p2_lineage(e):
@@ -96,9 +96,19 @@ def decide_action(evt: dict) -> dict:
         action = "MONITOR_ONLY"
         suppression_reason = "moving_context"
     elif decision == "INTERVENE" and urgency >= 60:
-        action = "SEND_COPING_MESSAGE"
-        recs = evt.get("recommendations", [])
-        message = recs[0] if recs else "Pause, notice the urge, and try one regulation strategy now."
+        categories = {c.strip() for c in str(intervention_type).split(',')}
+        allowed = set(SEMANTIC_CATEGORIES.get(evt.get('semantic_type'), ()))
+        if not categories or not categories <= allowed:
+            suppression_reason = "invalid_intervention_category"
+        else:
+            action = "SEND_COPING_MESSAGE"
+            recs = evt.get("recommendations", [])
+            templates = {
+                frozenset({'stress_regulation'}): "Pause and take a few slow, comfortable breaths.",
+                frozenset({'craving_coping'}): "Notice the craving, delay acting on it, and try a brief distraction.",
+                frozenset({'craving_coping', 'stress_regulation'}): "Pause, breathe comfortably, and delay acting on the craving.",
+            }
+            message = recs[0] if recs else templates[frozenset(categories)]
 
     return {
         "run_id": evt.get("run_id"),

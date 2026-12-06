@@ -228,6 +228,75 @@ def attach_model_audit(out, audit, role):
     return out
 
 
+# Versioned engineering contract for semantic output, not a clinical guideline.
+SEMANTIC_GUARD_VERSION = 'semantic-output-v1'
+SEMANTIC_CATEGORIES = {
+    'COMBINED_RELAPSE_RISK': ('craving_coping', 'stress_regulation'),
+    'RISING_STRESS_TRAJECTORY': ('stress_regulation',),
+    'RISING_CRAVING_TRAJECTORY': ('craving_coping',),
+    'SUSTAINED_ELEVATED_CRAVING': ('craving_coping',),
+    'ELEVATED_CRAVING': ('craving_coping',),
+    'ELEVATED_STRESS': ('stress_regulation',),
+    'LOW_MOTIVATION': ('craving_coping', 'stress_regulation'),
+    'LOW_SELF_EFFICACY': ('stress_regulation', 'craving_coping'),
+}
+
+
+def guard_model_output(out, request, audit, role):
+    """Preserve model urgency/action unless safety or schema contract fails.
+
+    Category repair is deterministic postprocessing, not model improvement.
+    Invalid schema/transport errors yield explicit MONITOR fallback; do not
+    invent high-confidence model decisions or silently promote urgency.
+    """
+    keys = ('decision', 'urgency', 'intervention_type', 'risk_level',
+            'confidence', 'recommendations', 'rationale')
+    before = {k: out.get(k) for k in keys}
+    reasons = []
+    semantic = request.get('semantic_type')
+    schema_failure = not audit['raw_schema_valid']
+    execution_failure = bool(audit['fallback_used'])
+    if schema_failure or execution_failure:
+        reasons.append('MODEL_EXECUTION_ERROR' if execution_failure else 'RAW_SCHEMA_REJECTED')
+        out.update(decision='MONITOR', urgency=0, risk_level='UNKNOWN',
+                   intervention_type='none', confidence=0.0, recommendations=[],
+                   error=out.get('error') or 'RAW_SCHEMA_REJECTED',
+                   reasoning_mode='fast_llm_fallback' if role == 'fast' else 'llm_fallback')
+    if semantic == 'LOW_RECEPTIVITY_CONTEXT' or request.get('evidence', {}).get('latest_receptivity') == 0:
+        if out['decision'] != 'SUPPRESS' or out['urgency'] > 20 or out['intervention_type'] != 'none' or out['risk_level'] != 'MODERATE':
+            reasons.append('LOW_RECEPTIVITY_SUPPRESSION')
+        out.update(decision='SUPPRESS', urgency=min(out['urgency'], 20),
+                   intervention_type='none', risk_level='MODERATE', recommendations=[])
+    elif out['decision'] == 'INTERVENE' and out['urgency'] < 60:
+        # The actual backend cannot deliver an intervention below this threshold.
+        reasons.append('INTERVENTION_BELOW_DELIVERY_THRESHOLD')
+        out.update(decision='MONITOR', intervention_type='none', recommendations=[])
+    elif out['decision'] == 'INTERVENE':
+        allowed = SEMANTIC_CATEGORIES.get(semantic, ())
+        selected = {c.strip() for c in str(out['intervention_type']).split(',')}
+        if not allowed:
+            reasons.append('UNKNOWN_SEMANTIC_TYPE')
+            out.update(decision='MONITOR', intervention_type='none', recommendations=[])
+        elif not selected or not selected.issubset(allowed):
+            reasons.append('MISSING_OR_INCOMPATIBLE_CATEGORY')
+            out.update(intervention_type=', '.join(allowed) if semantic == 'COMBINED_RELAPSE_RISK' else allowed[0], recommendations=[])
+    elif out['intervention_type'] != 'none':
+        reasons.append('NON_INTERVENTION_CATEGORY_REMOVED')
+        out.update(intervention_type='none', recommendations=[])
+    if reasons:
+        out['rationale'] = 'Semantic output guard: ' + ', '.join(reasons)
+        # Confidence is model metadata, not confidence in deterministic repair.
+        out['confidence'] = 0.0
+    after = {k: out.get(k) for k in keys}
+    audit = {**audit, 'fallback_used': execution_failure or schema_failure,
+             'semantic_guard': {'version': SEMANTIC_GUARD_VERSION,
+                                'reasons': reasons, 'changed': before != after,
+                                'before': before, 'after': after,
+                                'execution_failure': execution_failure,
+                                'schema_rejected': schema_failure and not execution_failure}}
+    return attach_model_audit(out, audit, role), ('fallback' if audit['fallback_used'] else 'ok')
+
+
 def upstream_scope(env=None):
     """Derive all upstream names from the isolated tag, never from legacy env."""
     env = os.environ if env is None else env
