@@ -108,6 +108,10 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
     plan=schedule(users,steps,interval,jitter,seed,offsets)
     disorder=float(os.environ.get('REVISION_DISORDER_SEC','0'))
     grace=int(os.environ.get('REVISION_GRACE_SEC','5'))
+    window_size_ms=1000*int(os.environ.get('REVISION_WINDOW_SIZE_SEC','25'))
+    window_advance_ms=1000*int(os.environ.get('REVISION_WINDOW_ADVANCE_SEC','5'))
+    if window_size_ms not in (15000,25000,35000) or window_advance_ms not in (5000,10000):
+        raise ValueError('Unsupported source window configuration')
     if disorder and (clock!='planned' or grace<disorder):
         raise ValueError('Disorder requires planned timestamps and grace >= bound')
     disorder_seed=int(os.environ.get('REVISION_DISORDER_SEED',str(seed*1000003+behavior_seed+91273)))
@@ -135,7 +139,8 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
             trajectories[i]=[coverage_state(i%9,step) for step in range(steps)]
         else:
             trajectories[i]=[mixed_risk_state(step,rngs[i]) for step in range(steps)]
-    report.update(disorder_sec=disorder,grace_sec=grace,disorder_seed=disorder_seed,delivery_plan_sha256=fingerprint(delivery))
+    report.update(disorder_sec=disorder,grace_sec=grace,disorder_seed=disorder_seed,delivery_plan_sha256=fingerprint(delivery),
+                  window_size_ms=window_size_ms,window_advance_ms=window_advance_ms)
     logical_onsets={}
     for t,i,step in plan:
         scenario=trajectories[i][step][0]
@@ -147,7 +152,7 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
     if clock=='planned':
         # Align the synthetic event-time grid across independent matched runs.
         # Source sends are still paced by real monotonic wall-clock time.
-        aligned=(epoch//5000+1)*5000
+        aligned=(epoch//window_advance_ms+1)*window_advance_ms
         start+=(aligned-epoch)/1000
         epoch=aligned
     report['event_time_epoch_ms']=epoch
@@ -179,7 +184,7 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
             if counts[user]%every==0 or not remaining[i]:
                 safe=min(last_time[user],epoch+min(remaining[i])-1) if disorder and remaining[i] else last_time[user]
                 marker(user,safe)
-            if not remaining[i]: marker(user,last_time[user]+25000+grace*1000+1,True)
+            if not remaining[i]: marker(user,last_time[user]+window_size_ms+grace*1000+1,True)
             # Append only newly ACKed records, not the complete history.
             checkpoint()
         report['pass_']=True

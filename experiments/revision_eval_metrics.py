@@ -181,7 +181,7 @@ def first_seen_comparison(upstream, config):
     for group in grouped.values():
         group.sort(key=lambda r:r['window_start_ms'])
         for a,b,c in zip(group,group[1:],group[2:]):
-            if b['window_start_ms']-a['window_start_ms']!=5000 or c['window_start_ms']-b['window_start_ms']!=5000:continue
+            if b['window_start_ms']-a['window_start_ms']!=upstream.get('window_advance_ms',5000) or c['window_start_ms']-b['window_start_ms']!=upstream.get('window_advance_ms',5000):continue
             for rule,field in [('R2','stress_avg'),('R3','craving_avg')]:
                 values=[r['aggregate'][field] for r in (a,b,c)]
                 if values[0]<values[1]<values[2] and values[2]-values[0]>=2:

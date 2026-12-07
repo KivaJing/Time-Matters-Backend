@@ -14,7 +14,7 @@ from revision_runtime import (fingerprint, canonical, source_prefix_next, upstre
 from .window_contract import membership_keys, aggregate_members, compare_windows, parse_message, LATEST_FIELDS
 from .state_store import ConfirmedStateStore
 from .rules import evaluate_rules
-from .trajectory import MODES, PrefixIndex, HoppingEvidence, raw_evidence
+from .trajectory import MODES, DELTA, MAX_GAP_MS, PrefixIndex, HoppingEvidence, raw_evidence
 
 
 class ConfirmedPipeline:
@@ -30,8 +30,11 @@ class ConfirmedPipeline:
         self.trajectory_mode=cfg.get('trajectory_mode','hopping')
         if self.trajectory_mode not in MODES:raise ValueError('Unsupported trajectory mode')
         self.trajectory_history={}
+        self.trajectory_delta=cfg.get('trajectory_delta',DELTA);self.trajectory_max_gap_ms=cfg.get('trajectory_max_gap_ms',MAX_GAP_MS)
+        if self.trajectory_delta not in (1.5,2.,2.5) or self.trajectory_max_gap_ms not in (10000,15000,20000):raise ValueError('Unsupported live trajectory parameters')
+        if self.trajectory_mode!='raw' and (self.trajectory_delta,self.trajectory_max_gap_ms)!=(DELTA,MAX_GAP_MS):raise ValueError('Non-default live trajectory parameters require raw mode')
         if self.precision not in ('integer','continuous'):raise ValueError('Unsupported state precision')
-        if (self.size,self.advance,self.minimum)!=(25000,5000,2) or self.grace not in (5000,20000,35000,65000) or self.publication_policy not in ('all_matched_windows','state_change_ttl'):
+        if self.size not in (15000,25000,35000) or self.advance not in (5000,10000) or self.minimum not in (2,3) or self.grace not in (5000,20000,35000,65000) or self.publication_policy not in ('all_matched_windows','state_change_ttl'):
             raise ValueError('Unsupported confirmed pipeline configuration')
         self.raw=defaultdict(list); self.hashes=defaultdict(list); self.raw_records=[]; self.ids=set()
         self.markers=[]; self.pending=defaultdict(deque); self.verified={}; self.latest=defaultdict(dict)
@@ -160,7 +163,7 @@ class ConfirmedPipeline:
                             evidence=tracker.append(row,[x[2] for x in members])
                             result=evaluate_rules(row,self.config,state)
                         else:
-                            evidence=raw_evidence(self.trajectory_mode,prefix,latest['timestamp'])
+                            evidence=raw_evidence(self.trajectory_mode,prefix,latest['timestamp'],delta=self.trajectory_delta,max_gap_ms=self.trajectory_max_gap_ms)
                             result=evaluate_rules(row,self.config,state,trajectory_evidence=evidence)
                         candidates={r['rule_id'] for r in result['all_candidates']} if result else set()
                         if any(v['matched']!=(rule in candidates) for rule,v in evidence.items()):
@@ -216,6 +219,7 @@ class ConfirmedPipeline:
     def report(self):
         return dict(scope='LIVE_INTERLEAVED_SINGLE_SOURCE_PARTITION',complete=self.complete(),
                     config_sha256=self.config_hash,publication_policy=self.publication_policy,trajectory_mode=self.trajectory_mode,grace_ms=self.grace,release_holdback_ms=self.holdback,
+                    window_size_ms=self.size,window_advance_ms=self.advance,min_event_count=self.minimum,trajectory_delta=self.trajectory_delta,trajectory_max_gap_ms=self.trajectory_max_gap_ms,
                     raw=self.raw_records,markers=self.markers,changes=self.changes,fences=self.fences,rejected_raw=self.rejected_raw,
                     window_ledger=self.ledger,generated=self.generated,wait_reasons=self.wait_reasons,
                     identical_post_close_updates=self.closed_identical_updates,
@@ -239,6 +243,15 @@ def run_service(build_semantic):
     if holdback!=config['confirmed_pipeline']['grace_ms']:config['confirmed_pipeline']['release_holdback_ms']=holdback
     if float(os.environ.get('REVISION_DISORDER_SEC','0'))>0:config['confirmed_pipeline']['bounded_disorder']=True
     config['confirmed_pipeline']['trajectory_mode']=os.environ.get('REVISION_TRAJECTORY_MODE','hopping')
+    # Record non-default values in the hash-bound configuration; preserve default
+    # config identity for historical comparisons.
+    for key,default,value in (
+        ('window_size_ms',25000,1000*int(os.environ.get('REVISION_WINDOW_SIZE_SEC','25'))),
+        ('advance_ms',5000,1000*int(os.environ.get('REVISION_WINDOW_ADVANCE_SEC','5'))),
+        ('min_event_count',2,int(os.environ.get('REVISION_MIN_EVENT_COUNT','2'))),
+        ('trajectory_delta',DELTA,float(os.environ.get('REVISION_TRAJECTORY_DELTA','2'))),
+        ('trajectory_max_gap_ms',MAX_GAP_MS,1000*int(os.environ.get('REVISION_TRAJECTORY_MAX_GAP_SEC','15')))):
+        if value!=default or key in config['confirmed_pipeline']:config['confirmed_pipeline'][key]=value
     engine=ConfirmedPipeline(tag,users,config,build_semantic)
     write_json_atomic(report_path,engine.report())
     journal=DeltaJournal(work,'upstream',interval_sec=2)

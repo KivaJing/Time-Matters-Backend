@@ -16,8 +16,9 @@ BIN_MS = 10000
 MAX_GAP_MS = 15000
 
 
-def rising(values):
-    return len(values) == 3 and values[0] < values[1] < values[2] and values[2] - values[0] >= DELTA
+def rising(values, *, delta=DELTA, points=3):
+    return (len(values) == points and points >= 2 and
+            all(a < b for a,b in zip(values, values[1:])) and values[-1] - values[0] >= delta)
 
 
 class PrefixIndex:
@@ -34,17 +35,17 @@ class PrefixIndex:
         self.times = sorted(by_time)
         self.rows = [by_time[t] for t in self.times]
 
-    def groups(self, mode, anchor):
+    def groups(self, mode, anchor, *, max_gap_ms=MAX_GAP_MS, points=3):
         stop = bisect_right(self.times, anchor)
         if not stop or self.times[stop-1] != anchor:
             raise ValueError('Trajectory anchor absent from verified raw prefix')
         if mode == 'raw':
-            points = self.rows[max(0, stop-3):stop]
-            if len(points) != 3:
+            selected = self.rows[max(0, stop-points):stop]
+            if len(selected) != points:
                 return [], 'INSUFFICIENT_DISTINCT_TIMESTAMPS'
-            if any(b[2]['timestamp']-a[2]['timestamp'] > MAX_GAP_MS for a,b in zip(points,points[1:])):
+            if any(b[2]['timestamp']-a[2]['timestamp'] > max_gap_ms for a,b in zip(selected,selected[1:])):
                 return [], 'OBSERVATION_GAP'
-            return [[p[2]] for p in points], None
+            return [[p[2]] for p in selected], None
         if mode != 'disjoint':
             raise ValueError('Unsupported raw trajectory method')
         # Three disjoint (left, right] bins ending at the latest observation
@@ -57,8 +58,14 @@ class PrefixIndex:
         return groups, None
 
 
-def raw_evidence(mode, prefix, anchor):
-    groups, reason = prefix.groups(mode, anchor)
+def raw_evidence(mode, prefix, anchor, *, delta=DELTA, max_gap_ms=MAX_GAP_MS, points=3):
+    # Optional parameters are used by the offline research screening only.
+    # Existing live callers retain the original 06C2 settings.
+    if not (0 < delta <= 10 and type(points) is int and 2 <= points <= 4 and type(max_gap_ms) is int and max_gap_ms > 0):
+        raise ValueError('Invalid trajectory research parameters')
+    if mode != 'raw' and (delta, max_gap_ms, points) != (DELTA, MAX_GAP_MS, 3):
+        raise ValueError('Non-default parameters require raw trajectory mode')
+    groups, reason = prefix.groups(mode, anchor, max_gap_ms=max_gap_ms, points=points)
     evidence = {}
     for rule, field in FIELDS.items():
         values = [sum(float(e[field]) for e in g)/len(g) for g in groups]
@@ -66,7 +73,7 @@ def raw_evidence(mode, prefix, anchor):
                               values=values, support_event_ids=[[e['event_id'] for e in g] for g in groups],
                               support_timestamps_ms=[[e['timestamp'] for e in g] for g in groups],
                               delta=values[-1]-values[0] if values else None,
-                              matched=rising(values), unavailable_reason=reason)
+                              matched=rising(values, delta=delta, points=points), unavailable_reason=reason)
     return evidence
 
 

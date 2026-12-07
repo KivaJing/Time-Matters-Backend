@@ -69,6 +69,9 @@ def configs(a,tag,work,topics):
     c['source']['REVISION_PRECISION']=getattr(a,'precision','integer')
     c['upstream']['REVISION_PRECISION']=c['source']['REVISION_PRECISION']
     c['upstream']['REVISION_TRAJECTORY_MODE']=getattr(a,'trajectory_mode','hopping')
+    for role in ('source','upstream'):
+        c[role].update(REVISION_WINDOW_SIZE_SEC=str(getattr(a,'window_size_sec',25)),REVISION_WINDOW_ADVANCE_SEC=str(getattr(a,'window_advance_sec',5)))
+    c['upstream'].update(REVISION_MIN_EVENT_COUNT=str(getattr(a,'min_event_count',2)),REVISION_TRAJECTORY_DELTA=str(getattr(a,'trajectory_delta',2.)),REVISION_TRAJECTORY_MAX_GAP_SEC=str(getattr(a,'trajectory_max_gap_sec',15)))
     c['source']['REVISION_BEHAVIOR_SEED']=str(a.seed if getattr(a,'behavior_seed',None) is None else a.behavior_seed)
     for r in c: c[r].update(base,GROUP_ID=tag+'_'+r)
     return c
@@ -82,7 +85,9 @@ def verify_upstream(source,up,records,registry,users,steps):
     assert len(up['fences'])==len(up['markers']) and not any(up['pending_markers'].values())
     assert len([m for m in up['fences'] if m['terminal']])==users
     source_rows=[(0,r['offset'],r['value']) for r in up['raw']]
-    expected=expected_windows(source_rows)
+    size=up.get('window_size_ms',25000);advance=up.get('window_advance_ms',5000)
+    assert source.get('window_size_ms',25000)==size and source.get('window_advance_ms',5000)==advance
+    expected=expected_windows(source_rows,size,advance)
     actual={}
     for r in up['changes']:
         v=r['value']; actual[(v['run_id'],v['user_id'],v['window_start_ms'],v['window_end_ms'])]=v
@@ -167,6 +172,11 @@ def main():
     ap.add_argument('--disorder-sec',type=float,default=0);ap.add_argument('--grace-sec',type=int,choices=(5,20,35,65),default=5)
     ap.add_argument('--release-holdback-sec',type=int,choices=(0,5,20,35,65),help='Additional confirmation wait after complete event-time prefix; default CEP grace')
     ap.add_argument('--trajectory-mode',choices=TRAJECTORY_MODES,default='hopping')
+    ap.add_argument('--window-size-sec',type=int,choices=(15,25,35),default=25)
+    ap.add_argument('--window-advance-sec',type=int,choices=(5,10),default=5)
+    ap.add_argument('--min-event-count',type=int,choices=(2,3),default=2)
+    ap.add_argument('--trajectory-delta',type=float,choices=(1.5,2.,2.5),default=2.)
+    ap.add_argument('--trajectory-max-gap-sec',type=int,choices=(10,15,20),default=15)
     ap.add_argument('--precision',choices=('integer','continuous'),default='integer');ap.add_argument('--behavior-seed',type=int)
     ap.add_argument('--seed',type=int,default=42);ap.add_argument('--synchronized',action='store_true');ap.add_argument('--fence-every',type=int,default=1)
     ap.add_argument('--timeout',type=int,default=120,help='drain timeout after source process exits')
@@ -190,11 +200,12 @@ def main():
         ap.error(f'Bounded research workload: users <= {MAX_USERS}, steps <= {MAX_STEPS}, raw <= {MAX_RAW}; resource interval 2-60 s')
     if not 0<=a.disorder_sec<=60 or a.disorder_sec>a.grace_sec or (a.disorder_sec and a.source_clock!='planned'):ap.error('Require planned clock and grace >= disorder bound')
     if a.release_holdback_sec is not None and (a.release_holdback_sec>a.grace_sec or a.source_clock!='planned'):ap.error('Release holdback requires planned clock and <= CEP grace')
+    if a.trajectory_mode!='raw' and (a.trajectory_delta,a.trajectory_max_gap_sec)!=(2.,15):ap.error('Non-default trajectory parameters require raw mode')
     plan=schedule(a.users,a.steps,a.interval,a.jitter,a.seed,not a.synchronized)
     hashes={p:sha(ROOT/p) for p in sorted(set(PATHS.values())|set(SUPPORT))}
     for p in hashes:
         if p.endswith('.py'): compile((ROOT/p).read_bytes(),p,'exec')
-    cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12,a.precision,a.grace_sec)
+    cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12,a.precision,a.grace_sec,a.window_size_sec,a.window_advance_sec)
     print('PLAN: actual source -> Kafka/ksqlDB -> confirmed rule engine -> real scheduler/fast/full/intervention; isolated topics',flush=True)
     print('WORKLOAD',json.dumps(dict(mode=a.mode,users=a.users,steps=a.steps,raw=len(plan),planned_span_sec=round(plan[-1][0],3),seed=a.seed)),flush=True)
     print('POLICY',json.dumps(dict(policy=a.policy,routing=a.routing,rate_mode=a.rate_mode,denial=a.denial,full_rate=a.full_rate,fast_rate=a.fast_rate,evidence_weight=a.evidence_weight,source_clock=a.source_clock,warmup=a.warmup)),flush=True)
@@ -262,7 +273,7 @@ def main():
         if set(topics.values()) & set(admin.list_topics()):raise RuntimeError('Topic collision')
         admin.create_topics([NewTopic(name,1,1,topic_configs={'cleanup.policy':'delete'}) for k,name in topics.items() if k!='changes'])
         admin.close();admin=None
-        report['cep']=deploy_revision(cfg,tag,a.ksql_url,a.precision,a.grace_sec);query=report['cep']['query_id'];write_json_atomic(path,report)
+        report['cep']=deploy_revision(cfg,tag,a.ksql_url,a.precision,a.grace_sec,a.window_size_sec,a.window_advance_sec);query=report['cep']['query_id'];write_json_atomic(path,report)
         end=time.monotonic()+90
         while True:
             show=http_post_json(a.ksql_url.rstrip('/')+'/ksql',{'ksql':'SHOW QUERIES;','streamsProperties':{}})
@@ -340,6 +351,8 @@ def main():
         report['upstream_verified']=True
         report['trajectory_audit']=verify_trajectory(up)
         assert report['trajectory_audit']['mode']==a.trajectory_mode
+        assert report['trajectory_audit']['parameters']==dict(window_size_ms=a.window_size_sec*1000,window_advance_ms=a.window_advance_sec*1000,min_event_count=a.min_event_count,trajectory_delta=a.trajectory_delta,trajectory_max_gap_ms=a.trajectory_max_gap_sec*1000), 'Unexpected live parameter readback'
+        report['live_parameters']=report['trajectory_audit']['parameters']
         report['source_design']={k:source[k] for k in ('mode','precision','behavior_seed','latent_trajectory_sha256','planned_schedule_sha256','disorder_sec','grace_sec','disorder_seed','delivery_plan_sha256')}
         marker_acks={r['value']['marker_id']:r['ack_epoch_ms'] for r in source['markers']}
         report['progress_latencies']=[{**r,'marker_ack_to_verified_ms':r['verified_at_ms']-marker_acks[r['marker_id']]} for r in up['fences']]
@@ -358,7 +371,7 @@ def main():
         m['observed_drain_ms']=report['observed_drain_ms']
         report['window_verification']=up['window_verification']
         assert up['window_verification']['open_windows']==0
-        assert up['window_verification']['confirmed_memberships']==len(source_acks)*5
+        assert up['window_verification']['confirmed_memberships']==sum(r['event_count'] for r in up['window_ledger'])
         report['capacity_diagnostics']={'nominal_offered_raw_per_sec':m['nominal_offered_raw_per_sec'],
               'achieved_raw_ack_rate_per_sec':m['source_raw_ack_rate_per_sec'],
               'p95_emission_lateness_ms':m['source_emission_lateness_ms']['p95'],

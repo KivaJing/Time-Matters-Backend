@@ -164,7 +164,7 @@ def build_sql(cfg: dict) -> str:
     )
 
 
-def build_revision_sql(cfg, tag, precision="integer", grace_sec=5):
+def build_revision_sql(cfg, tag, precision="integer", grace_sec=5, window_size_sec=25, window_advance_sec=5):
     """Fresh single-partition CEP query; never DROP a legacy table/topic."""
     import re
     if not re.fullmatch(r'rev_[a-f0-9]{12}', tag):
@@ -174,6 +174,7 @@ def build_revision_sql(cfg, tag, precision="integer", grace_sec=5):
              'min_events':1, 'partitions':1}:
         raise ValueError('Unsupported revision CEP configuration')
     if grace_sec not in (5,20,35,65):raise ValueError('Unsupported grace')
+    if window_size_sec not in (15,25,35) or window_advance_sec not in (5,10):raise ValueError('Unsupported window research parameters')
     stream = tag.upper() + '_S'
     table = tag.upper() + '_T'
     template = SQL_TEMPLATE.replace('CREATE STREAM IF NOT EXISTS raw_state_events',
@@ -189,12 +190,12 @@ def build_revision_sql(cfg, tag, precision="integer", grace_sec=5):
     sql = template.format(auto_offset_reset='earliest', cache_max_bytes_buffering=0,
                           processing_guarantee='at_least_once', commit_interval_ms=50,
                           raw_topic=tag+'_raw', out_table=table, out_topic=tag+'_changes',
-                          window_size_sec=25, window_advance_sec=5, min_events=1, drop_stmt='')
+                          window_size_sec=window_size_sec, window_advance_sec=window_advance_sec, min_events=1, drop_stmt='')
     return sql, stream, table
 
 
-def deploy_revision(cfg, tag, url, precision="integer", grace_sec=5):
-    sql, stream, table = build_revision_sql(cfg, tag, precision, grace_sec)
+def deploy_revision(cfg, tag, url, precision="integer", grace_sec=5, window_size_sec=25, window_advance_sec=5):
+    sql, stream, table = build_revision_sql(cfg, tag, precision, grace_sec, window_size_sec, window_advance_sec)
     resp = http_post_json(url.rstrip('/')+'/ksql', {'ksql':sql, 'streamsProperties':{}}, timeout_sec=60)
     if not isinstance(resp, list):
         raise RuntimeError('Invalid ksqlDB response: '+repr(resp))

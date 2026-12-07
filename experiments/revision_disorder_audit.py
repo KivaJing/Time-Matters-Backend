@@ -8,6 +8,9 @@ def audit(source, up):
     bound=source.get('disorder_sec',0)*1000
     grace=source.get('grace_sec',5)*1000
     assert up.get('grace_ms',5000)==grace
+    size=up.get('window_size_ms',25000);advance=up.get('window_advance_ms',5000)
+    assert source.get('window_size_ms',25000)==size and source.get('window_advance_ms',5000)==advance
+    assert size in (15000,25000,35000) and advance in (5000,10000)
     holdback=up.get('release_holdback_ms',grace);assert 0<=holdback<=grace
     rows=defaultdict(list); hashes=defaultdict(list); ids={}; peak=-1; lags=[]; user_late=0; peaks={}
     epoch=source['event_time_epoch_ms']
@@ -29,7 +32,7 @@ def audit(source, up):
         assert m['previous_marker_id']==(last[u]['marker_id'] if u in last else None)
         if u in last:assert not last[u]['terminal'] and safe>last[u]['safe_time_ms'] and n>=last[u]['count']
         assert all(e['timestamp']>safe for e in rows[u][n:])
-        if m['terminal']:assert n==len(rows[u]) and safe>max(e['timestamp'] for e in prefix)+25000+grace
+        if m['terminal']:assert n==len(rows[u]) and safe>max(e['timestamp'] for e in prefix)+size+grace
         else:assert safe<=max(e['timestamp'] for e in prefix)
         last[u]=m
     assert set(last)==set(rows) and all(m['terminal'] for m in last.values())
