@@ -14,6 +14,7 @@ from revision_runtime import (fingerprint, canonical, source_prefix_next, upstre
 from .window_contract import membership_keys, aggregate_members, compare_windows, parse_message, LATEST_FIELDS
 from .state_store import ConfirmedStateStore
 from .rules import evaluate_rules
+from .trajectory import MODES, PrefixIndex, HoppingEvidence, raw_evidence
 
 
 class ConfirmedPipeline:
@@ -23,6 +24,9 @@ class ConfirmedPipeline:
         self.size=cfg['window_size_ms']; self.advance=cfg['advance_ms']; self.grace=cfg['grace_ms']; self.minimum=cfg['min_event_count']
         self.publication_policy=cfg['publication_policy']
         self.precision=cfg.get('state_precision','integer')
+        self.trajectory_mode=cfg.get('trajectory_mode','hopping')
+        if self.trajectory_mode not in MODES:raise ValueError('Unsupported trajectory mode')
+        self.trajectory_history={}
         if self.precision not in ('integer','continuous'):raise ValueError('Unsupported state precision')
         if (self.size,self.advance,self.grace,self.minimum)!=(25000,5000,5000,2) or self.publication_policy not in ('all_matched_windows','state_change_ttl'):
             raise ValueError('Unsupported confirmed pipeline configuration')
@@ -128,6 +132,7 @@ class ConfirmedPipeline:
                 new=sorted(expected); t=now_ms(); self.wait_reasons.pop(u,None)
                 # Store and evaluate only verified latest aggregate snapshots, in event-time order.
                 state=self.states.setdefault(u,ConfirmedStateStore(self.config,self.tag,u,self.advance))
+                prefix=PrefixIndex(rows[:count]) if new and self.trajectory_mode!='hopping' else None
                 for k in new:
                     row=dict(actual[k]); members=closing[k]
                     context=max(members,key=lambda x:(x[2]['timestamp'],x[1])); latest=context[2]
@@ -144,7 +149,17 @@ class ConfirmedPipeline:
                     if row['event_count']<self.minimum:
                         ledger['outcome']='LOW_COUNT_FILTERED'
                     else:
-                        result=evaluate_rules(row,self.config,state)
+                        if self.trajectory_mode=='hopping':
+                            tracker=self.trajectory_history.setdefault(u,HoppingEvidence(self.advance))
+                            evidence=tracker.append(row,[x[2] for x in members])
+                            result=evaluate_rules(row,self.config,state)
+                        else:
+                            evidence=raw_evidence(self.trajectory_mode,prefix,latest['timestamp'])
+                            result=evaluate_rules(row,self.config,state,trajectory_evidence=evidence)
+                        candidates={r['rule_id'] for r in result['all_candidates']} if result else set()
+                        if any(v['matched']!=(rule in candidates) for rule,v in evidence.items()):
+                            raise ValueError('Trajectory evidence/candidate mismatch')
+                        ledger['trajectory_evidence']=evidence
                         ledger['outcome']='MATCH' if result else 'NO_MATCH'
                         if result:
                             ledger.update(dominant_rule=result['rule_id'],all_rules=[r['rule_id'] for r in result['all_candidates']])
@@ -160,6 +175,7 @@ class ConfirmedPipeline:
                                      config_sha256=self.config_hash,source_event_ids=event_ids,
                                      source_scenario_onset_ms=latest['scenario_onset_ms'],confirmed_at_ms=t,confirmation_trigger=ledger['confirmation_trigger'],
                                      context_source_event_id=latest['event_id'],context_source_offset=context[1])
+                            e['trajectory_evidence']={rule:v for rule,v in evidence.items() if v['matched']}
                             ledger.update(dominant_rule=result['rule_id'],all_rules=[r['rule_id'] for r in result['all_candidates']],semantic_event_id=eid)
                             # Preserve intended identity before external publication. Failure stops service.
                             self.ledger.append(ledger)
@@ -193,7 +209,7 @@ class ConfirmedPipeline:
 
     def report(self):
         return dict(scope='LIVE_INTERLEAVED_SINGLE_SOURCE_PARTITION',complete=self.complete(),
-                    config_sha256=self.config_hash,publication_policy=self.publication_policy,
+                    config_sha256=self.config_hash,publication_policy=self.publication_policy,trajectory_mode=self.trajectory_mode,
                     raw=self.raw_records,markers=self.markers,changes=self.changes,fences=self.fences,
                     window_ledger=self.ledger,generated=self.generated,wait_reasons=self.wait_reasons,
                     identical_post_close_updates=self.closed_identical_updates,
@@ -212,6 +228,7 @@ def run_service(build_semantic):
     config=json.loads((Path(__file__).parent/'config.json').read_text()); users=['user_'+str(i+1) for i in range(int(os.environ['REVISION_USERS']))]
     config['confirmed_pipeline']['publication_policy']=os.environ.get('REVISION_PUBLICATION_POLICY',config['confirmed_pipeline']['publication_policy'])
     config['confirmed_pipeline']['state_precision']=os.environ.get('REVISION_PRECISION','integer')
+    config['confirmed_pipeline']['trajectory_mode']=os.environ.get('REVISION_TRAJECTORY_MODE','hopping')
     engine=ConfirmedPipeline(tag,users,config,build_semantic)
     write_json_atomic(report_path,engine.report())
     journal=DeltaJournal(work,'upstream',interval_sec=2)

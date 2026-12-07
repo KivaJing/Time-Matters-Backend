@@ -26,6 +26,8 @@ from revision_broker_readback import make_reader, broker_bounds
 from llm_reasoner.scheduler_policy import Policy, POLICIES, ROUTING_MODES, RATE_MODES, DENIAL_MODES
 from revision_eval_metrics import metrics, sample_processes, first_seen_comparison, distribution
 from revision_resources import ResourceMonitor
+from revision_trajectory_audit import verify_trajectory
+from rule_engine.trajectory import MODES as TRAJECTORY_MODES
 
 PATHS={**DOWN_PATHS,'upstream':'rule_engine/rule_engine.py','source':'simulator/event_generator.py'}
 MODULES={**DOWN_MODULES,'upstream':'rule_engine.rule_engine','source':'simulator.event_generator'}
@@ -33,7 +35,7 @@ SUPPORT=['revision_runtime.py','rule_engine/confirmed_pipeline.py','rule_engine/
          'rule_engine/state_store.py','rule_engine/rules.py','rule_engine/config.json',
          'simulator/revision_source.py','ksqldb/deploy_ksql.py','ksqldb/ksql_config.json',
          'experiments/revision_integrated_run.py','experiments/revision_downstream_smoke.py',
-         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','llm_reasoner/scheduler_policy.py','experiments/revision_resources.py']
+         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','rule_engine/trajectory.py','experiments/revision_trajectory_audit.py','llm_reasoner/scheduler_policy.py','experiments/revision_resources.py']
 MAX_USERS=400
 MAX_STEPS=120
 MAX_RAW=24000
@@ -62,6 +64,7 @@ def configs(a,tag,work,topics):
     c['source']['REVISION_SOURCE_CLOCK']=a.source_clock
     c['source']['REVISION_PRECISION']=getattr(a,'precision','integer')
     c['upstream']['REVISION_PRECISION']=c['source']['REVISION_PRECISION']
+    c['upstream']['REVISION_TRAJECTORY_MODE']=getattr(a,'trajectory_mode','hopping')
     c['source']['REVISION_BEHAVIOR_SEED']=str(a.seed if getattr(a,'behavior_seed',None) is None else a.behavior_seed)
     for r in c: c[r].update(base,GROUP_ID=tag+'_'+r)
     return c
@@ -157,6 +160,7 @@ def main():
     ap.add_argument('--mode',choices=('coverage','mixed_risk','sustained_risk'),default='coverage');ap.add_argument('--users',type=int,default=9)
     ap.add_argument('--steps',type=int,default=12);ap.add_argument('--interval',type=float,default=5.0);ap.add_argument('--jitter',type=float,default=0.1)
     ap.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'),default='all_matched_windows');
+    ap.add_argument('--trajectory-mode',choices=TRAJECTORY_MODES,default='hopping')
     ap.add_argument('--precision',choices=('integer','continuous'),default='integer');ap.add_argument('--behavior-seed',type=int)
     ap.add_argument('--seed',type=int,default=42);ap.add_argument('--synchronized',action='store_true');ap.add_argument('--fence-every',type=int,default=1)
     ap.add_argument('--timeout',type=int,default=120,help='drain timeout after source process exits')
@@ -326,6 +330,8 @@ def main():
         report['upstream_counts']={k:len(up[k]) for k in ('raw','markers','changes','fences','window_ledger','generated')}
         report['publication_policy']=up['publication_policy'];report['window_outcomes']=up['window_outcomes'];report['input']=verify_upstream(source,up,report['records'],registry,a.users,a.steps)
         report['upstream_verified']=True
+        report['trajectory_audit']=verify_trajectory(up)
+        assert report['trajectory_audit']['mode']==a.trajectory_mode
         report['source_design']={k:source[k] for k in ('mode','precision','behavior_seed','latent_trajectory_sha256','planned_schedule_sha256')}
         marker_acks={r['value']['marker_id']:r['ack_epoch_ms'] for r in source['markers']}
         report['progress_latencies']=[{**r,'marker_ack_to_verified_ms':r['verified_at_ms']-marker_acks[r['marker_id']]} for r in up['fences']]

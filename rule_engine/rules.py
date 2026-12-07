@@ -74,7 +74,7 @@ def _pick_routing_hint(
     return "rule_based"
 
 
-def evaluate_rules(event: Dict[str, Any], config: Dict[str, Any], state_store) -> Optional[Dict[str, Any]]:
+def evaluate_rules(event: Dict[str, Any], config: Dict[str, Any], state_store, trajectory_evidence=None) -> Optional[Dict[str, Any]]:
     th = config["thresholds"]
 
     craving_avg = float(event.get("craving_avg", 0) or 0)
@@ -132,23 +132,27 @@ def evaluate_rules(event: Dict[str, Any], config: Dict[str, Any], state_store) -
         )
 
     # 3) Trajectories
-    if state_store.is_rising(user_id, "stress_avg", windows=3, delta=2.0):
+    if (trajectory_evidence["R2"]["matched"] if trajectory_evidence is not None else
+            state_store.is_rising(user_id, "stress_avg", windows=3, delta=2.0)):
         candidates.append(
             _candidate(
                 "RISING_STRESS_TRAJECTORY",
                 "HIGH",
                 "R2",
-                "Stress increased across 3 consecutive windows.",
+                ("Stress increased across 3 consecutive windows." if trajectory_evidence is None else
+                 "Stress increased across three event-time points (" + trajectory_evidence["R2"]["method"] + ")."),
             )
         )
 
-    if state_store.is_rising(user_id, "craving_avg", windows=3, delta=2.0):
+    if (trajectory_evidence["R3"]["matched"] if trajectory_evidence is not None else
+            state_store.is_rising(user_id, "craving_avg", windows=3, delta=2.0)):
         candidates.append(
             _candidate(
                 "RISING_CRAVING_TRAJECTORY",
                 "HIGH",
                 "R3",
-                "Craving increased across 3 consecutive windows.",
+                ("Craving increased across 3 consecutive windows." if trajectory_evidence is None else
+                 "Craving increased across three event-time points (" + trajectory_evidence["R3"]["method"] + ")."),
             )
         )
 

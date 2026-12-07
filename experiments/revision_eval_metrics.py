@@ -187,6 +187,7 @@ def first_seen_comparison(upstream, config):
                                         source_step=context['source_seq'],scenario=context['scenario'],within_episode=same_episode,member_scenarios=scenarios,member_steps=sorted({v['source_seq'] for v in members})))
     return dict(scope='ACTUAL_REVISION_CHANGELOG_COUNTERFACTUAL_NOT_LEGACY_RUNTIME_OR_EXTERNAL_TRUTH',
                 first_seen_evaluated=len(old),legacy_required_field_skips=missing,legacy_duplicate_skips=duplicates,
+                latest_triples_method='HOPPING_WINDOW_MEANS_DIAGNOSTIC',confirmed_trajectory_mode=upstream.get('trajectory_mode','hopping'),
                 first_seen_event_count_distribution=dict(Counter(v['event_count'] for v in old.values())),
                 confirmed_windows=len(new),rule_counts=counts,latest_eligible_triples=triples,
                 latest_triple_counts=dict(Counter(x['rule'] for x in triples)),

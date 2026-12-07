@@ -20,6 +20,8 @@ from revision_integrated_run import MAX_USERS, MAX_STEPS, MAX_RAW
 
 def profiles(suite):
     base=['--rate-mode','token_bucket','--full-rate','3','--fast-rate','4','--denial','drop']
+    if suite=='trajectory':
+        return {mode:base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2','--precision','continuous','--trajectory-mode',mode] for mode in ('hopping','disjoint','raw')}
     if suite=='workload':
         return {f'{mode}_{precision}':base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2','--precision',precision] for mode in ('mixed_risk','sustained_risk') for precision in ('integer','continuous')}
     if suite=='scaling':
@@ -50,12 +52,12 @@ def plan(a):
                 mode=name.rsplit('_',1)[0] if a.suite=='workload' else a.mode
                 args=[sys.executable,str(RUNNER),'--execute','--evaluation','--source-clock','planned','--publication-policy',publication,
                       '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',mode,'--users',str(users),'--steps',str(a.steps),
-                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(getattr(a,'schedule_seed',2026) if a.suite=='workload' else seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
+                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(getattr(a,'schedule_seed',2026) if a.suite in ('workload','trajectory') else seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
                       '--docker-project',getattr(a,'docker_project','kafka-cep-prototype'),'--resource-interval',str(getattr(a,'resource_interval',5))]
                 if getattr(a,'skip_external_resources',False):args+=['--skip-external-resources']
                 if a.synchronized:args+=['--synchronized']
                 args+=arms[name]
-                if a.suite=='workload':args+=['--behavior-seed',str(seed)]
+                if a.suite in ('workload','trajectory'):args+=['--behavior-seed',str(seed)]
                 result.append({'seed':seed,'users':users,'profile':name,'command':args})
     return result
 
@@ -191,6 +193,17 @@ def run(a,items):
                     triples=[t for t in cf['latest_eligible_triples'] if t['rule']==rule and t['all_min2']]
                     row[rule+'_eligible_min2']=len(triples)
                     row[rule+'_within_target_episode_min2']=sum(t.get('within_episode',False) and t.get('member_scenarios')==[phase] for t in triples)
+            elif a.suite=='trajectory':
+                audit=r['trajectory_audit'];design=r['source_design']
+                if not audit['pass_'] or audit['mode']!=item['profile'] or design['behavior_seed']!=item['seed'] or design['precision']!='continuous':
+                    raise RuntimeError('Unexpected trajectory arm or failed evidence verification')
+                matched={'raw':signature['raw'],'aggregates':audit['aggregate_signature'],'schedule':design['planned_schedule_sha256'],'latent':design['latent_trajectory_sha256']}
+                prior=summary['matched_signatures'].setdefault(seed,matched)
+                if prior!=matched:raise RuntimeError('Trajectory raw/aggregate pairing mismatch')
+                for rule,values in audit['rules'].items():
+                    for key,v in values.items():
+                        if isinstance(v,int):row[rule+'_'+key]=v
+                entry['trajectory_audit']=audit
             else:
                 prior=summary['matched_signatures'].setdefault(seed,signature)
                 if signature!=prior:raise RuntimeError('Matched logical input/window/semantic signature mismatch; do not pool these arms')
@@ -206,7 +219,7 @@ def run(a,items):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling','workload'),default='core')
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling','workload','trajectory'),default='core')
     p.add_argument('--loads',type=int,nargs='+');p.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'));
     p.add_argument('--docker-project',default='kafka-cep-prototype');p.add_argument('--resource-interval',type=float,default=5);p.add_argument('--skip-external-resources',action='store_true');
     p.add_argument('--schedule-seed',type=int,default=2026,help='fixed schedule seed for workload suite; --seeds are behavior seeds there')
@@ -220,6 +233,7 @@ def main():
     if a.suite!='scaling' and a.publication_policy=='state_change_ttl':p.error('Matched policy arms require all_matched_windows: wall-time TTL makes offered semantic counts runtime-dependent')
     if not 2<=a.resource_interval<=60:p.error('Invalid resource interval')
     if not 12<=a.steps<=MAX_STEPS or a.interval<1 or not 0<=a.jitter<a.interval/2 or not 0<=a.warmup<=3 or a.timeout<15:p.error('Invalid workload or warm-up')
+    if a.suite=='trajectory' and a.mode!='sustained_risk':p.error('Trajectory matrix uses sustained_risk')
     items=plan(a);print('MATRIX_PLAN',json.dumps([{'seed':x['seed'],'users':x['users'],'profile':x['profile']} for x in items]),flush=True)
     if a.execute:run(a,items)
 
