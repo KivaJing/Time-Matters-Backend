@@ -58,6 +58,7 @@ def metrics(report, source, upstream, deadlines=(15000,30000,60000)):
         e=row['value'];k=(e['user_id'],e['scenario_onset_ms'])
         if k not in episodes:
             episodes[k]=dict(user_id=k[0],onset_event_ms=k[1],onset_sent_ms=e['sent_at_ms'],scenario=e['scenario'],semantic_ids=[],message_times=[],action_times=[],raw_observations=0,receptive_not_in_meeting_observations=0)
+        episodes[k]['onset_sent_ms']=min(episodes[k]['onset_sent_ms'],e['sent_at_ms'])
         episodes[k]['raw_observations']+=1
         episodes[k]['receptive_not_in_meeting_observations']+=int(e.get('receptivity')==1 and e.get('in_meeting')==0)
     by_severity=defaultdict(Counter);by_trigger=defaultdict(lambda:defaultdict(list));rows=[]
@@ -77,15 +78,18 @@ def metrics(report, source, upstream, deadlines=(15000,30000,60000)):
                  confirmation_trigger=e['confirmation_trigger'],final_outcome=o,
                  initial_route=a.get('initial_route'),preferred_route=a.get('preferred_route'),actual_route=a.get('selected_route'),
                  scheduler_queue_wait_ms=w,source_sent_to_confirmation_ms=e['confirmed_at_ms']-e['source_last_sent_at_ms'],
+                 source_event_time_to_confirmation_ms=e['confirmed_at_ms']-e['source_last_event_ts_ms'],
                  scenario=e['source_latest_scenario'],scenario_onset_sent_ms=ep['onset_sent_ms'])
         by_trigger[e['confirmation_trigger']]['source_sent_to_confirmation_ms'].append(row['source_sent_to_confirmation_ms'])
+        by_trigger[e['confirmation_trigger']]['source_event_time_to_confirmation_ms'].append(row['source_event_time_to_confirmation_ms'])
         if r is not None:
             row['llm_latency_ms']=r.get('llm_latency_ms',r.get('llm_ms'))
         if v:
             t=v['intervention_ts_ms']; ep['action_times'].append(t)
             row.update(action=v['action'],backend_ts_ms=t,source_sent_to_backend_ms=t-e['source_last_sent_at_ms'],
-                       confirmation_to_backend_ms=t-e['confirmed_at_ms'],scenario_onset_sent_to_backend_ms=t-ep['onset_sent_ms'])
-            for k in ('source_sent_to_backend_ms','confirmation_to_backend_ms','scenario_onset_sent_to_backend_ms'):
+                       confirmation_to_backend_ms=t-e['confirmed_at_ms'],scenario_onset_sent_to_backend_ms=t-ep['onset_sent_ms'],
+                       source_event_time_to_backend_ms=t-e['source_last_event_ts_ms'],scenario_event_time_to_backend_ms=t-ep['onset_event_ms'])
+            for k in ('source_sent_to_backend_ms','confirmation_to_backend_ms','scenario_onset_sent_to_backend_ms','source_event_time_to_backend_ms','scenario_event_time_to_backend_ms'):
                 by_trigger[e['confirmation_trigger']][k].append(row[k])
             if v['action']=='SEND_COPING_MESSAGE':
                 group['coping_message']+=1;ep['message_times'].append(t)
@@ -98,12 +102,15 @@ def metrics(report, source, upstream, deadlines=(15000,30000,60000)):
     for e in episodes.values():
         e['published_semantic_count']=len(e['semantic_ids'])
         e['first_backend_delay_ms']=min(e['action_times'])-e['onset_sent_ms'] if e['action_times'] else None
+        e['first_coping_event_time_delay_ms']=min(e['message_times'])-e['onset_event_ms'] if e['message_times'] else None
         e['first_coping_delay_ms']=min(e['message_times'])-e['onset_sent_ms'] if e['message_times'] else None
         e['has_high_semantic']=any(events[x]['severity'] in ('HIGH','VERY_HIGH') for x in e['semantic_ids'])
     def opportunity_summary(es):
         n=len(es);detected=sum(e['published_semantic_count']>0 for e in es);messages=[e['first_coping_delay_ms'] for e in es if e['first_coping_delay_ms'] is not None]
         return dict(episodes=n,semantic_detected=detected,backend_action=sum(e['first_backend_delay_ms'] is not None for e in es),coping_generated=len(messages),
                     no_coping_by_end=n-len(messages),onset_to_first_coping_ms=distribution(messages),
+                    event_time_onset_to_first_coping_ms=distribution([e['first_coping_event_time_delay_ms'] for e in es if e['first_coping_event_time_delay_ms'] is not None]),
+                    coping_by_event_time_deadline={str(d):sum(e['first_coping_event_time_delay_ms'] is not None and 0<=e['first_coping_event_time_delay_ms']<=d for e in es) for d in deadlines},
                     coping_by_deadline={str(d):sum(0<=v<=d for v in messages) for d in deadlines})
     for e in risk:counts[e['scenario']]+=1
     outcomes={k:dict(v) for k,v in by_severity.items()}
@@ -184,7 +191,7 @@ def first_seen_comparison(upstream, config):
                     same_episode=len({(v['scenario'],v['scenario_onset_ms']) for v in members})==1
                     triples.append(dict(rule=rule,user_id=c['user_id'],window_start_ms=c['window_start_ms'],values=values,
                                         event_counts=[r['event_count'] for r in (a,b,c)],all_min2=all(r['event_count']>=2 for r in (a,b,c)),
-                                        source_step=context['source_seq'],scenario=context['scenario'],within_episode=same_episode,member_scenarios=scenarios,member_steps=sorted({v['source_seq'] for v in members})))
+                                        source_step=context.get('logical_step',context['source_seq']),scenario=context['scenario'],within_episode=same_episode,member_scenarios=scenarios,member_steps=sorted({v.get('logical_step',v['source_seq']) for v in members})))
     return dict(scope='ACTUAL_REVISION_CHANGELOG_COUNTERFACTUAL_NOT_LEGACY_RUNTIME_OR_EXTERNAL_TRUTH',
                 first_seen_evaluated=len(old),legacy_required_field_skips=missing,legacy_duplicate_skips=duplicates,
                 latest_triples_method='HOPPING_WINDOW_MEANS_DIAGNOSTIC',confirmed_trajectory_mode=upstream.get('trajectory_mode','hopping'),

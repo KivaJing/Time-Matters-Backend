@@ -20,6 +20,12 @@ from revision_integrated_run import MAX_USERS, MAX_STEPS, MAX_RAW
 
 def profiles(suite):
     base=['--rate-mode','token_bucket','--full-rate','3','--fast-rate','4','--denial','drop']
+    if suite=='disorder':
+        # Fixed 65s grace across all five delay bounds, plus short-grace
+        # controls for ordered, 15s and 30s delivery. No confounded sweep.
+        arms={f'delay{delay}_g{grace}':base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2','--precision','continuous','--trajectory-mode','raw','--disorder-sec',str(delay),'--grace-sec',str(grace)] for delay,grace in ((0,5),(0,65),(5,65),(15,20),(15,65),(30,35),(30,65),(60,65))}
+        arms['delay60_g65_h0']=arms['delay60_g65']+['--release-holdback-sec','0']
+        return arms
     if suite=='trajectory':
         return {mode:base+['--policy','hybrid','--routing','dynamic','--evidence-weight','0.2','--precision','continuous','--trajectory-mode',mode] for mode in ('hopping','disjoint','raw')}
     if suite=='workload':
@@ -43,6 +49,8 @@ def profiles(suite):
 
 def plan(a):
     arms=profiles(a.suite); result=[]
+    if getattr(a,'profiles',None):
+        arms={name:arms[name] for name in a.profiles}
     loads=getattr(a,'loads',None) or ([10,50,100,200] if a.suite=='scaling' else [a.users])
     publication=getattr(a,'publication_policy',None) or ('state_change_ttl' if a.suite=='scaling' else 'all_matched_windows')
     for seed in a.seeds:
@@ -52,12 +60,12 @@ def plan(a):
                 mode=name.rsplit('_',1)[0] if a.suite=='workload' else a.mode
                 args=[sys.executable,str(RUNNER),'--execute','--evaluation','--source-clock','planned','--publication-policy',publication,
                       '--bootstrap',a.bootstrap,'--ksql-url',a.ksql_url,'--mode',mode,'--users',str(users),'--steps',str(a.steps),
-                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(getattr(a,'schedule_seed',2026) if a.suite in ('workload','trajectory') else seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
+                      '--interval',str(a.interval),'--jitter',str(a.jitter),'--seed',str(getattr(a,'schedule_seed',2026) if a.suite in ('workload','trajectory','disorder') else seed),'--warmup',str(a.warmup),'--timeout',str(a.timeout),
                       '--docker-project',getattr(a,'docker_project','kafka-cep-prototype'),'--resource-interval',str(getattr(a,'resource_interval',5))]
                 if getattr(a,'skip_external_resources',False):args+=['--skip-external-resources']
                 if a.synchronized:args+=['--synchronized']
                 args+=arms[name]
-                if a.suite in ('workload','trajectory'):args+=['--behavior-seed',str(seed)]
+                if a.suite in ('workload','trajectory','disorder'):args+=['--behavior-seed',str(seed)]
                 result.append({'seed':seed,'users':users,'profile':name,'command':args})
     return result
 
@@ -123,9 +131,12 @@ def verify_precision_pair(left,right):
 
 def run(a,items):
     work=ROOT/'runs'/('matrix_'+uuid.uuid4().hex[:12]);work.mkdir(parents=True)
-    pair_sources={}; schedule_signatures={}
+    pair_sources={}; schedule_signatures={}; delivery_signatures={}
     path=work/'matrix.json';summary={'pass':False,'suite':a.suite,'scope':'LOAD_STRATIFIED_FULL_PIPELINE' if a.suite=='scaling' else 'MATCHED_LOGICAL_INPUT_FULL_PIPELINE_NOT_IDENTICAL_REAL_ARRIVAL_TIMES','arguments':vars(a),
                       'matrix_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'plan':items,'runs':[],'rows':[],'matched_signatures':{}}
+    if a.suite=='disorder':
+        summary['scope']='BOUNDED_DISORDER_ON_MATCHED_FINITE_SOURCE_WITH_GRACE_AND_RELEASE_HOLDBACK_CONTROLS'
+        summary['matched_delivery_signatures']=delivery_signatures
     if a.suite=='workload':
         summary['scope']='FACTORIAL_SIMULATOR_PRECISION_ON_REVISED_LIVE_PIPELINE_WITH_MATCHED_PRECISION_PAIRS'
         summary['precision_pairs']={}
@@ -193,6 +204,26 @@ def run(a,items):
                     triples=[t for t in cf['latest_eligible_triples'] if t['rule']==rule and t['all_min2']]
                     row[rule+'_eligible_min2']=len(triples)
                     row[rule+'_within_target_episode_min2']=sum(t.get('within_episode',False) and t.get('member_scenarios')==[phase] for t in triples)
+            elif a.suite=='disorder':
+                audit=r['disorder_audit'];design=r['source_design'];m=r['evaluation_metrics'];episode=m['risk_episodes']
+                assert audit['pass_'] and design['behavior_seed']==item['seed'] and design['precision']=='continuous'
+                assert r['trajectory_audit']['mode']=='raw'
+                expected=f'delay{int(design["disorder_sec"])}_g{design["grace_sec"]}'+('_h0' if audit['release_holdback_ms']==0 else '')
+                assert item['profile']==expected
+                matched={'raw':audit['raw_signature'],'window_rule_support':audit['window_rule_support_signature'],'schedule':design['planned_schedule_sha256'],'latent':design['latent_trajectory_sha256']}
+                if summary['matched_signatures'].setdefault(seed,matched)!=matched:
+                    raise RuntimeError('Disorder changed verified event-time aggregate/rule/support or logical input; preserve results for investigation')
+                delivery_key=seed+':'+str(design['disorder_sec'])
+                delivery_match={'arrival':audit['arrival_order_signature'],'plan':design['delivery_plan_sha256'],'disorder_seed':design['disorder_seed']}
+                if delivery_signatures.setdefault(delivery_key,delivery_match)!=delivery_match:raise RuntimeError('Disorder delivery schedule mismatch between grace/holdback arms')
+                entry['disorder_audit']=audit;entry['source_design']=design;entry['trajectory_audit']=r['trajectory_audit']
+                row.update(disorder_sec=design['disorder_sec'],grace_sec=design['grace_sec'],release_holdback_sec=audit['release_holdback_ms']/1000,disorder_seed=design['disorder_seed'],global_late_count=audit['global_late_count'],per_user_late_count=audit['per_user_late_count'],max_global_lateness_ms=audit['max_global_lateness_ms'],mean_planned_delivery_delay_ms=audit['mean_planned_delivery_delay_ms'],max_planned_delivery_delay_ms=audit['max_planned_delivery_delay_ms'],
+                           event_time_episodes_coping_30s=episode['coping_by_event_time_deadline']['30000'],event_time_episodes_coping_60s=episode['coping_by_event_time_deadline']['60000'],event_time_onset_to_first_coping_p95_ms=episode['event_time_onset_to_first_coping_ms']['p95'],
+                           online_event_time_to_confirmation_p95_ms=m['by_confirmation_trigger'].get('ONLINE_PROGRESS',{}).get('source_event_time_to_confirmation_ms',{}).get('p95'),terminal_window_count=sum(x['new_closed_windows'] for x in r['progress_latencies'] if x['terminal']),
+                           raw_signature=audit['raw_signature'],window_rule_support_signature=audit['window_rule_support_signature'])
+                for rule,values in r['trajectory_audit']['rules'].items():
+                    for key,v in values.items():
+                        if isinstance(v,int):row[rule+'_'+key]=v
             elif a.suite=='trajectory':
                 audit=r['trajectory_audit'];design=r['source_design']
                 if not audit['pass_'] or audit['mode']!=item['profile'] or design['behavior_seed']!=item['seed'] or design['precision']!='continuous':
@@ -219,8 +250,8 @@ def run(a,items):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling','workload','trajectory'),default='core')
-    p.add_argument('--loads',type=int,nargs='+');p.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'));
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--execute',action='store_true');p.add_argument('--suite',choices=('core','admission','rate','evidence','routes','scaling','workload','trajectory','disorder'),default='core')
+    p.add_argument('--profiles',nargs='+',help='Optional subset of suite profiles for a pilot');p.add_argument('--loads',type=int,nargs='+');p.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'));
     p.add_argument('--docker-project',default='kafka-cep-prototype');p.add_argument('--resource-interval',type=float,default=5);p.add_argument('--skip-external-resources',action='store_true');
     p.add_argument('--schedule-seed',type=int,default=2026,help='fixed schedule seed for workload suite; --seeds are behavior seeds there')
     p.add_argument('--seeds',type=int,nargs='+',default=[42]);p.add_argument('--users',type=int,default=18);p.add_argument('--steps',type=int,default=12)
@@ -233,7 +264,8 @@ def main():
     if a.suite!='scaling' and a.publication_policy=='state_change_ttl':p.error('Matched policy arms require all_matched_windows: wall-time TTL makes offered semantic counts runtime-dependent')
     if not 2<=a.resource_interval<=60:p.error('Invalid resource interval')
     if not 12<=a.steps<=MAX_STEPS or a.interval<1 or not 0<=a.jitter<a.interval/2 or not 0<=a.warmup<=3 or a.timeout<15:p.error('Invalid workload or warm-up')
-    if a.suite=='trajectory' and a.mode!='sustained_risk':p.error('Trajectory matrix uses sustained_risk')
+    if a.suite in ('trajectory','disorder') and a.mode!='sustained_risk':p.error('Trajectory/disorder matrix uses sustained_risk')
+    if a.profiles and (len(set(a.profiles))!=len(a.profiles) or not set(a.profiles)<=set(profiles(a.suite))):p.error('Unknown/duplicate profile')
     items=plan(a);print('MATRIX_PLAN',json.dumps([{'seed':x['seed'],'users':x['users'],'profile':x['profile']} for x in items]),flush=True)
     if a.execute:run(a,items)
 

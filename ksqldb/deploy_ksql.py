@@ -164,7 +164,7 @@ def build_sql(cfg: dict) -> str:
     )
 
 
-def build_revision_sql(cfg, tag, precision="integer"):
+def build_revision_sql(cfg, tag, precision="integer", grace_sec=5):
     """Fresh single-partition CEP query; never DROP a legacy table/topic."""
     import re
     if not re.fullmatch(r'rev_[a-f0-9]{12}', tag):
@@ -173,6 +173,7 @@ def build_revision_sql(cfg, tag, precision="integer"):
     if r != {'window_size_sec':25, 'window_advance_sec':5, 'grace_sec':5,
              'min_events':1, 'partitions':1}:
         raise ValueError('Unsupported revision CEP configuration')
+    if grace_sec not in (5,20,35,65):raise ValueError('Unsupported grace')
     stream = tag.upper() + '_S'
     table = tag.upper() + '_T'
     template = SQL_TEMPLATE.replace('CREATE STREAM IF NOT EXISTS raw_state_events',
@@ -180,7 +181,7 @@ def build_revision_sql(cfg, tag, precision="integer"):
     template = template.replace('FROM raw_state_events', 'FROM ' + stream)
     template = template.replace('PARTITIONS=3', 'PARTITIONS=1')
     template = template.replace('ADVANCE BY {window_advance_sec} SECONDS)',
-                                'ADVANCE BY {window_advance_sec} SECONDS, GRACE PERIOD 5 SECONDS)')
+                                'ADVANCE BY {window_advance_sec} SECONDS, GRACE PERIOD '+str(grace_sec)+' SECONDS)')
     if precision not in ('integer','continuous'): raise ValueError('Invalid precision')
     if precision=='continuous':
         for field in ('craving','stress','motivation','self_efficacy'):
@@ -192,8 +193,8 @@ def build_revision_sql(cfg, tag, precision="integer"):
     return sql, stream, table
 
 
-def deploy_revision(cfg, tag, url, precision="integer"):
-    sql, stream, table = build_revision_sql(cfg, tag, precision)
+def deploy_revision(cfg, tag, url, precision="integer", grace_sec=5):
+    sql, stream, table = build_revision_sql(cfg, tag, precision, grace_sec)
     resp = http_post_json(url.rstrip('/')+'/ksql', {'ksql':sql, 'streamsProperties':{}}, timeout_sec=60)
     if not isinstance(resp, list):
         raise RuntimeError('Invalid ksqlDB response: '+repr(resp))

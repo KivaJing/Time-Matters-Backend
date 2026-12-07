@@ -24,7 +24,7 @@ def verify_trajectory(up):
     hist=defaultdict(list); aggregates=[]; emitted={x['value']['semantic_event_id']:x['value'] for x in up['generated']}
     for row in up['window_ledger']:
         u=row['user_id'];agg=row['aggregate'];start=row['window_start_ms'];anchor=agg['last_event_ts_ms'];m=markers[row['fence_marker_id']]
-        assert m['user_id']==u and row['window_end_ms']+5000<m['safe_time_ms']
+        assert m['user_id']==u and row['window_end_ms']+up.get('release_holdback_ms',up.get('grace_ms',5000))<m['safe_time_ms']
         assert row['source_prefix_sha256']==m['prefix_sha256']
         members=[by_id[eid] for eid in row['source_event_ids']]
         assert members and all(e['user_id']==u and e['source_seq']<m['count'] and start<=e['timestamp']<row['window_end_ms'] for e in members)

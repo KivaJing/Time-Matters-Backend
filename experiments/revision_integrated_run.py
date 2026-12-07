@@ -35,7 +35,7 @@ SUPPORT=['revision_runtime.py','rule_engine/confirmed_pipeline.py','rule_engine/
          'rule_engine/state_store.py','rule_engine/rules.py','rule_engine/config.json',
          'simulator/revision_source.py','ksqldb/deploy_ksql.py','ksqldb/ksql_config.json',
          'experiments/revision_integrated_run.py','experiments/revision_downstream_smoke.py',
-         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','rule_engine/trajectory.py','experiments/revision_trajectory_audit.py','llm_reasoner/scheduler_policy.py','experiments/revision_resources.py']
+         'experiments/revision_broker_readback.py','experiments/revision_eval_metrics.py','rule_engine/trajectory.py','experiments/revision_trajectory_audit.py','llm_reasoner/scheduler_policy.py','experiments/revision_resources.py','experiments/revision_disorder_audit.py']
 MAX_USERS=400
 MAX_STEPS=120
 MAX_RAW=24000
@@ -62,6 +62,10 @@ def configs(a,tag,work,topics):
                           MAX_LLM_REQUESTS_PER_SEC=str(a.full_rate),MAX_FAST_LLM_REQUESTS_PER_SEC=str(a.fast_rate),
                           FORCE_ROUTE=a.force_route)
     c['source']['REVISION_SOURCE_CLOCK']=a.source_clock
+    for role in ('source','upstream'):
+        c[role].update(REVISION_DISORDER_SEC=str(getattr(a,'disorder_sec',0)),REVISION_GRACE_SEC=str(getattr(a,'grace_sec',5)))
+    holdback=getattr(a,'release_holdback_sec',None)
+    c['upstream']['REVISION_RELEASE_HOLDBACK_SEC']=str(getattr(a,'grace_sec',5) if holdback is None else holdback)
     c['source']['REVISION_PRECISION']=getattr(a,'precision','integer')
     c['upstream']['REVISION_PRECISION']=c['source']['REVISION_PRECISION']
     c['upstream']['REVISION_TRAJECTORY_MODE']=getattr(a,'trajectory_mode','hopping')
@@ -160,6 +164,8 @@ def main():
     ap.add_argument('--mode',choices=('coverage','mixed_risk','sustained_risk'),default='coverage');ap.add_argument('--users',type=int,default=9)
     ap.add_argument('--steps',type=int,default=12);ap.add_argument('--interval',type=float,default=5.0);ap.add_argument('--jitter',type=float,default=0.1)
     ap.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'),default='all_matched_windows');
+    ap.add_argument('--disorder-sec',type=float,default=0);ap.add_argument('--grace-sec',type=int,choices=(5,20,35,65),default=5)
+    ap.add_argument('--release-holdback-sec',type=int,choices=(0,5,20,35,65),help='Additional confirmation wait after complete event-time prefix; default CEP grace')
     ap.add_argument('--trajectory-mode',choices=TRAJECTORY_MODES,default='hopping')
     ap.add_argument('--precision',choices=('integer','continuous'),default='integer');ap.add_argument('--behavior-seed',type=int)
     ap.add_argument('--seed',type=int,default=42);ap.add_argument('--synchronized',action='store_true');ap.add_argument('--fence-every',type=int,default=1)
@@ -182,11 +188,13 @@ def main():
     if a.mode=='coverage' and a.users%9!=0: ap.error('coverage requires a multiple of 9 users')
     if not 1<=a.users<=MAX_USERS or not 1<=a.steps<=MAX_STEPS or a.users*a.steps>MAX_RAW or a.interval<1 or a.fence_every<1 or a.timeout<15 or not 2<=a.resource_interval<=60:
         ap.error(f'Bounded research workload: users <= {MAX_USERS}, steps <= {MAX_STEPS}, raw <= {MAX_RAW}; resource interval 2-60 s')
+    if not 0<=a.disorder_sec<=60 or a.disorder_sec>a.grace_sec or (a.disorder_sec and a.source_clock!='planned'):ap.error('Require planned clock and grace >= disorder bound')
+    if a.release_holdback_sec is not None and (a.release_holdback_sec>a.grace_sec or a.source_clock!='planned'):ap.error('Release holdback requires planned clock and <= CEP grace')
     plan=schedule(a.users,a.steps,a.interval,a.jitter,a.seed,not a.synchronized)
     hashes={p:sha(ROOT/p) for p in sorted(set(PATHS.values())|set(SUPPORT))}
     for p in hashes:
         if p.endswith('.py'): compile((ROOT/p).read_bytes(),p,'exec')
-    cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12,a.precision)
+    cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12,a.precision,a.grace_sec)
     print('PLAN: actual source -> Kafka/ksqlDB -> confirmed rule engine -> real scheduler/fast/full/intervention; isolated topics',flush=True)
     print('WORKLOAD',json.dumps(dict(mode=a.mode,users=a.users,steps=a.steps,raw=len(plan),planned_span_sec=round(plan[-1][0],3),seed=a.seed)),flush=True)
     print('POLICY',json.dumps(dict(policy=a.policy,routing=a.routing,rate_mode=a.rate_mode,denial=a.denial,full_rate=a.full_rate,fast_rate=a.fast_rate,evidence_weight=a.evidence_weight,source_clock=a.source_clock,warmup=a.warmup)),flush=True)
@@ -254,7 +262,7 @@ def main():
         if set(topics.values()) & set(admin.list_topics()):raise RuntimeError('Topic collision')
         admin.create_topics([NewTopic(name,1,1,topic_configs={'cleanup.policy':'delete'}) for k,name in topics.items() if k!='changes'])
         admin.close();admin=None
-        report['cep']=deploy_revision(cfg,tag,a.ksql_url,a.precision);query=report['cep']['query_id'];write_json_atomic(path,report)
+        report['cep']=deploy_revision(cfg,tag,a.ksql_url,a.precision,a.grace_sec);query=report['cep']['query_id'];write_json_atomic(path,report)
         end=time.monotonic()+90
         while True:
             show=http_post_json(a.ksql_url.rstrip('/')+'/ksql',{'ksql':'SHOW QUERIES;','streamsProperties':{}})
@@ -276,7 +284,7 @@ def main():
         report['source_start_epoch_ms']=time.time_ns()//1000000
         active_start=time.monotonic()
         start('source');print('LIVE_SOURCE_STARTED',tag,flush=True)
-        absolute_deadline=time.monotonic()+plan[-1][0]+a.timeout+90;drain_deadline=None;quiet=None;last_progress=0
+        absolute_deadline=time.monotonic()+plan[-1][0]+a.disorder_sec+a.timeout+90;drain_deadline=None;quiet=None;last_progress=0
         while time.monotonic()<absolute_deadline:
             alive();read_outputs()
             if time.monotonic()-last_resource_sample>=1:
@@ -332,11 +340,13 @@ def main():
         report['upstream_verified']=True
         report['trajectory_audit']=verify_trajectory(up)
         assert report['trajectory_audit']['mode']==a.trajectory_mode
-        report['source_design']={k:source[k] for k in ('mode','precision','behavior_seed','latent_trajectory_sha256','planned_schedule_sha256')}
+        report['source_design']={k:source[k] for k in ('mode','precision','behavior_seed','latent_trajectory_sha256','planned_schedule_sha256','disorder_sec','grace_sec','disorder_seed','delivery_plan_sha256')}
         marker_acks={r['value']['marker_id']:r['ack_epoch_ms'] for r in source['markers']}
         report['progress_latencies']=[{**r,'marker_ack_to_verified_ms':r['verified_at_ms']-marker_acks[r['marker_id']]} for r in up['fences']]
         reconcile(report,require_replay=False);verify_audit_links(report);coverage_summary(report,up,a.mode,require_paths=not a.evaluation)
         report['evaluation_metrics']=metrics(report,source,up)
+        from revision_disorder_audit import audit
+        report['disorder_audit']=audit(source,up) if a.source_clock=='planned' and a.trajectory_mode=='raw' else None
         report['window_counterfactual']=first_seen_comparison(up,json.loads((ROOT/'rule_engine/config.json').read_text()))
         report['resource_scope']='RUNNER_OWNED_PYTHON_PROCESSES_PLUS_SHARED_EXTERNAL_CONTAINER_AND_HOST_GPU_SAMPLES' if 'external_resources' in report else 'RUNNER_OWNED_PYTHON_PROCESSES_ONLY'
         m=report['evaluation_metrics'];source_acks=[r['ack_epoch_ms'] for r in source['raw']]

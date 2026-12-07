@@ -23,19 +23,22 @@ class ConfirmedPipeline:
         self.config_hash=fingerprint(config); cfg=config['confirmed_pipeline']
         self.size=cfg['window_size_ms']; self.advance=cfg['advance_ms']; self.grace=cfg['grace_ms']; self.minimum=cfg['min_event_count']
         self.publication_policy=cfg['publication_policy']
+        self.bounded_disorder=cfg.get('bounded_disorder',False)
+        self.holdback=cfg.get('release_holdback_ms',self.grace)
+        if type(self.holdback) is not int or not 0<=self.holdback<=self.grace:raise ValueError('Unsupported release holdback')
         self.precision=cfg.get('state_precision','integer')
         self.trajectory_mode=cfg.get('trajectory_mode','hopping')
         if self.trajectory_mode not in MODES:raise ValueError('Unsupported trajectory mode')
         self.trajectory_history={}
         if self.precision not in ('integer','continuous'):raise ValueError('Unsupported state precision')
-        if (self.size,self.advance,self.grace,self.minimum)!=(25000,5000,5000,2) or self.publication_policy not in ('all_matched_windows','state_change_ttl'):
+        if (self.size,self.advance,self.minimum)!=(25000,5000,2) or self.grace not in (5000,20000,35000,65000) or self.publication_policy not in ('all_matched_windows','state_change_ttl'):
             raise ValueError('Unsupported confirmed pipeline configuration')
         self.raw=defaultdict(list); self.hashes=defaultdict(list); self.raw_records=[]; self.ids=set()
         self.markers=[]; self.pending=defaultdict(deque); self.verified={}; self.latest=defaultdict(dict)
         self.changes=[]; self.closed=defaultdict(dict); self.states={}; self.ledger=[]; self.fences=[]; self.generated=[]
         self.wait_reasons={}; self.closed_identical_updates=0
         self.members=defaultdict(dict); self.prefix_max=defaultdict(list)
-        self.aggregate_folds=0; self.confirmed_memberships=0
+        self.aggregate_folds=0; self.confirmed_memberships=0; self.rejected_raw=[]
 
     def _identity(self, e):
         if e['run_id']!=self.tag or e['user_id'] not in self.users:
@@ -56,7 +59,9 @@ class ConfirmedPipeline:
                 raise ValueError('Invalid source state: '+field)
         if any(e.get(f) is None for f in LATEST_FIELDS): raise ValueError('Missing source context')
         prev=self.verified.get(u)
-        if prev and (prev['terminal'] or ts<=prev['safe_time_ms']): raise ValueError('Raw violates previously verified fence')
+        if prev and (prev['terminal'] or ts<=prev['safe_time_ms']):
+            self.rejected_raw.append(dict(reason='LATE_AFTER_VERIFIED_FENCE',partition=partition,offset=offset,value=e,verified_marker_id=prev['marker_id'],verified_safe_time_ms=prev['safe_time_ms']))
+            raise ValueError('Raw violates previously verified fence')
         h=source_prefix_next(self.hashes[u][-1] if rows else '',offset,key,value)
         self.hashes[u].append(h); item=(0,offset,e); rows.append(item); self.ids.add(e['event_id'])
         maxima=self.prefix_max[u]; maxima.append(max(ts,maxima[-1]) if maxima else ts)
@@ -92,7 +97,7 @@ class ConfirmedPipeline:
         if k in self.closed[u]:
             if compare_windows({k:self.closed[u][k]},{k:e}): raise ValueError('Conflicting change after release')
             self.closed_identical_updates+=1
-        elif u in self.verified and self.verified[u]['safe_time_ms']>k[3]+self.grace:
+        elif u in self.verified and self.verified[u]['safe_time_ms']>k[3]+self.holdback:
             raise ValueError('Unexpected new window behind confirmed fence')
         self.changes.append({'offset':offset,'value':e})
         if k not in self.closed[u]: self.latest[u][k]=e
@@ -109,22 +114,23 @@ class ConfirmedPipeline:
                 later=rows[count:]; safe=m['safe_time_ms']; max_ts=self.prefix_max[u][count-1]
                 if m['terminal']:
                     if later or safe<=max_ts+self.size+self.grace: raise ValueError('Invalid terminal fence')
-                elif safe!=max_ts or any(x[2]['timestamp']<=safe for x in later):
-                    raise ValueError('Source progress promise violated')
+                elif (safe>max_ts if self.bounded_disorder else safe!=max_ts) or any(x[2]['timestamp']<=safe for x in later):
+                    raise ValueError('Source progress promise violated: '+repr({'marker_id':m['marker_id'],'safe_time_ms':safe,'max_prefix_timestamp':max_ts,'late_suffix_offsets':[x[1] for x in later if x[2]['timestamp']<=safe]}))
                 prev=self.verified.get(u)
                 if prev and any(x[2]['timestamp']<=prev['safe_time_ms'] for x in rows[prev['count']:count]):
                     raise ValueError('New raw prefix violates earlier fence')
                 # Earlier closed windows are immutable: on_raw/on_change reject
                 # changes behind the last verified fence. The source promise
                 # also proves that rows beyond this prefix cannot be members of
-                # a window with end+grace < safe. Retain the full raw/changelog
+                # a window with end+release_holdback < safe. CEP grace is
+                # separate: a certified prefix already establishes completeness. Retain the full raw/changelog
                 # history for the independent terminal audit, not for each fold.
-                closing={k:members for k,members in self.members[u].items() if safe>k[3]+self.grace}
+                closing={k:members for k,members in self.members[u].items() if safe>k[3]+self.holdback}
                 if any(x[2]['source_seq']>=count for members in closing.values() for x in members):
                     raise ValueError('Window contains observations beyond verified prefix')
                 expected={k:aggregate_members(k,members) for k,members in closing.items()}
                 self.aggregate_folds+=len(expected)
-                actual={k:v for k,v in self.latest[u].items() if safe>k[3]+self.grace}
+                actual={k:v for k,v in self.latest[u].items() if safe>k[3]+self.holdback}
                 problems=compare_windows(expected,actual)
                 if problems:
                     self.wait_reasons[u]={'marker_id':m['marker_id'],'mismatches':problems[:8]}; break
@@ -209,8 +215,8 @@ class ConfirmedPipeline:
 
     def report(self):
         return dict(scope='LIVE_INTERLEAVED_SINGLE_SOURCE_PARTITION',complete=self.complete(),
-                    config_sha256=self.config_hash,publication_policy=self.publication_policy,trajectory_mode=self.trajectory_mode,
-                    raw=self.raw_records,markers=self.markers,changes=self.changes,fences=self.fences,
+                    config_sha256=self.config_hash,publication_policy=self.publication_policy,trajectory_mode=self.trajectory_mode,grace_ms=self.grace,release_holdback_ms=self.holdback,
+                    raw=self.raw_records,markers=self.markers,changes=self.changes,fences=self.fences,rejected_raw=self.rejected_raw,
                     window_ledger=self.ledger,generated=self.generated,wait_reasons=self.wait_reasons,
                     identical_post_close_updates=self.closed_identical_updates,
                     window_verification=dict(method='incremental_open_memberships_v1',aggregate_folds=self.aggregate_folds,
@@ -228,6 +234,10 @@ def run_service(build_semantic):
     config=json.loads((Path(__file__).parent/'config.json').read_text()); users=['user_'+str(i+1) for i in range(int(os.environ['REVISION_USERS']))]
     config['confirmed_pipeline']['publication_policy']=os.environ.get('REVISION_PUBLICATION_POLICY',config['confirmed_pipeline']['publication_policy'])
     config['confirmed_pipeline']['state_precision']=os.environ.get('REVISION_PRECISION','integer')
+    config['confirmed_pipeline']['grace_ms']=1000*int(os.environ.get('REVISION_GRACE_SEC','5'))
+    holdback=1000*int(os.environ.get('REVISION_RELEASE_HOLDBACK_SEC',os.environ.get('REVISION_GRACE_SEC','5')))
+    if holdback!=config['confirmed_pipeline']['grace_ms']:config['confirmed_pipeline']['release_holdback_ms']=holdback
+    if float(os.environ.get('REVISION_DISORDER_SEC','0'))>0:config['confirmed_pipeline']['bounded_disorder']=True
     config['confirmed_pipeline']['trajectory_mode']=os.environ.get('REVISION_TRAJECTORY_MODE','hopping')
     engine=ConfirmedPipeline(tag,users,config,build_semantic)
     write_json_atomic(report_path,engine.report())

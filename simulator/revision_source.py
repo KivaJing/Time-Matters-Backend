@@ -43,6 +43,14 @@ def schedule(users, steps, interval, jitter, seed, offsets):
     return sorted(plan)
 
 
+def disorder_plan(plan, bound_sec, seed):
+    """Deterministic bounded delivery delays; event timestamps remain unchanged."""
+    if not 0 <= bound_sec <= 60:
+        raise ValueError('Unsupported disorder bound')
+    rng=random.Random(seed)
+    return sorted((t+rng.uniform(0,bound_sec),t,u,step) for t,u,step in plan)
+
+
 def sustained_plan(steps, rng, generators):
     """Synthetic heterogeneous episodes. Durations and intensity vary independently
     of the detector; no rejection sampling or threshold-dependent selection.
@@ -98,6 +106,15 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
     if mode not in ('coverage','mixed_risk','sustained_risk') or (mode=='coverage' and users%9!=0) or every<1:
         raise ValueError('Invalid revision source mode/fence frequency')
     plan=schedule(users,steps,interval,jitter,seed,offsets)
+    disorder=float(os.environ.get('REVISION_DISORDER_SEC','0'))
+    grace=int(os.environ.get('REVISION_GRACE_SEC','5'))
+    if disorder and (clock!='planned' or grace<disorder):
+        raise ValueError('Disorder requires planned timestamps and grace >= bound')
+    disorder_seed=int(os.environ.get('REVISION_DISORDER_SEED',str(seed*1000003+behavior_seed+91273)))
+    delivery=disorder_plan(plan,disorder,disorder_seed)
+    remaining=defaultdict(set)
+    for t,i,step in plan:remaining[i].add(round(t*1000))
+    if any(len(v)!=steps for v in remaining.values()):raise ValueError('Duplicate planned timestamp')
     report=dict(pass_=False,scope='SINGLE_OWNER_INTERLEAVED_SOURCE',raw=[],markers=[],
                 users=users,steps=steps,interval_sec=interval,jitter_sec=jitter,seed=seed,offsets=offsets,mode=mode,source_clock=clock,precision=precision,behavior_seed=behavior_seed)
     write_json_atomic(report_path,report)
@@ -118,6 +135,12 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
             trajectories[i]=[coverage_state(i%9,step) for step in range(steps)]
         else:
             trajectories[i]=[mixed_risk_state(step,rngs[i]) for step in range(steps)]
+    report.update(disorder_sec=disorder,grace_sec=grace,disorder_seed=disorder_seed,delivery_plan_sha256=fingerprint(delivery))
+    logical_onsets={}
+    for t,i,step in plan:
+        scenario=trajectories[i][step][0]
+        if step==0 or trajectories[i][step-1][0]!=scenario:logical_onsets[i,step]=round(t*1000)
+        else:logical_onsets[i,step]=logical_onsets[i,step-1]
     report['latent_trajectory_sha256']=fingerprint(trajectories)
     report['planned_schedule_sha256']=fingerprint(plan)
     start=time.monotonic(); epoch=time.time_ns()//1_000_000
@@ -128,31 +151,35 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
         start+=(aligned-epoch)/1000
         epoch=aligned
     report['event_time_epoch_ms']=epoch
-    def marker(user, terminal=False):
-        safe=last_time[user]+30001 if terminal else last_time[user]
+    last_safe={}
+    def marker(user, safe, terminal=False):
+        if user in last_safe and safe<=last_safe[user]:return
+        last_safe[user]=safe
         m=progress_marker(tag,user,counts[user],hashes[user],previous[user],safe,terminal,time.time_ns()//1_000_000)
         off=send_ack(p,topics['progress'],user.encode(),canonical(m))
         previous[user]=m['marker_id']; report['markers'].append({'offset':off,'value':m,'ack_epoch_ms':time.time_ns()//1_000_000})
     try:
-        for delay,i,step in plan:
-            time.sleep(max(0,start+delay-time.monotonic()))
+        for arrival,delay,i,step in delivery:
+            time.sleep(max(0,start+arrival-time.monotonic()))
             user='user_'+str(i+1)
             scenario,state=trajectories[i][step]
             e=make_event(user,state,scenario,step,precision=precision)
             if clock=='planned': e['timestamp']=epoch+round(delay*1000)
             ts=e['timestamp']
-            if ts<=last_time.get(user,-1): raise RuntimeError('Non-increasing source event time')
+            if not disorder and ts<=last_time.get(user,-1): raise RuntimeError('Non-increasing source event time')
             if last_scenario.get(user)!=scenario: onset[user]=ts
             last_scenario[user]=scenario
-            e.update(run_id=tag,source_seq=step,scenario_onset_ms=onset[user],
-                     planned_emit_ms=epoch+round(delay*1000),
+            e.update(run_id=tag,source_seq=counts[user],scenario_onset_ms=epoch+logical_onsets[i,step] if clock=='planned' else onset[user],
+                     planned_emit_ms=epoch+round(arrival*1000),
                      event_id=fingerprint([tag,user,step]))
             key=user.encode(); value=canonical(e); off=send_ack(p,topics['raw'],key,value)
             if off!=len(report['raw']): raise RuntimeError('Raw offset discontinuity')
-            hashes[user]=source_prefix_next(hashes[user],off,key,value); counts[user]+=1; last_time[user]=ts
+            hashes[user]=source_prefix_next(hashes[user],off,key,value); counts[user]+=1; last_time[user]=max(ts,last_time.get(user,-1)); remaining[i].remove(round(delay*1000))
             report['raw'].append({'offset':off,'value':e,'ack_epoch_ms':time.time_ns()//1_000_000})
-            if counts[user]%every==0 or step==steps-1: marker(user)
-            if step==steps-1: marker(user,True)
+            if counts[user]%every==0 or not remaining[i]:
+                safe=min(last_time[user],epoch+min(remaining[i])-1) if disorder and remaining[i] else last_time[user]
+                marker(user,safe)
+            if not remaining[i]: marker(user,last_time[user]+25000+grace*1000+1,True)
             # Append only newly ACKed records, not the complete history.
             checkpoint()
         report['pass_']=True
