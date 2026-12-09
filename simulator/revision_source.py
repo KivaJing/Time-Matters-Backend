@@ -30,13 +30,13 @@ def coverage_state(index, step):
     return ('baseline' if step < 3 else 'coverage_R'+str(index)), s
 
 
-def schedule(users, steps, interval, jitter, seed, offsets):
+def schedule(users, steps, interval, jitter, seed, offsets, common_sampling=False):
     if users < 1 or steps < 1 or interval <= 0 or not 0 <= jitter < interval/2:
         raise ValueError('Invalid source schedule')
     plan=[]
     for u in range(users):
         rng=random.Random(seed*1000003+u)
-        offset=rng.uniform(0, interval) if offsets else 0.
+        offset=rng.uniform(0, 10 if common_sampling else interval) if offsets else 0.
         for step in range(steps):
             delay=offset+step*interval+(rng.uniform(-jitter,jitter) if step else 0.)
             plan.append((delay,u,step))
@@ -78,6 +78,28 @@ def sustained_plan(steps, rng, generators):
     return result
 
 
+def sample_latent(knots, interval):
+    """10-second knots, linear risk variables within episodes; left-held context.
+    Include both endpoints. Scene changes occur at the original knot times.
+    """
+    horizon = (len(knots)-1)*10
+    if interval not in (5,10,15) or horizon % interval:
+        raise ValueError('Sampling interval must divide latent horizon')
+    samples=[]; onsets=[]; onset=0
+    knot_onsets=[]
+    for j,(scene,_) in enumerate(knots):
+        if j==0 or scene!=knots[j-1][0]: onset=j*10
+        knot_onsets.append(onset)
+    for t in range(0,horizon+1,int(interval)):
+        j=t//10; scene,state=knots[j]; state=dict(state)
+        if t%10 and j+1<len(knots) and knots[j+1][0]==scene:
+            f=(t%10)/10
+            for k in ('craving','stress','motivation','self_efficacy'):
+                state[k]=(1-f)*state[k]+f*knots[j+1][1][k]
+        samples.append((scene,state)); onsets.append(knot_onsets[j])
+    return samples,onsets
+
+
 def send_ack(producer, topic, key, value):
     acks=[]; errors=[]
     def callback(err,msg):
@@ -105,7 +127,10 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
     if precision not in ('integer','continuous'): raise ValueError('Invalid precision')
     if mode not in ('coverage','mixed_risk','sustained_risk') or (mode=='coverage' and users%9!=0) or every<1:
         raise ValueError('Invalid revision source mode/fence frequency')
-    plan=schedule(users,steps,interval,jitter,seed,offsets)
+    common=os.environ.get('REVISION_COMMON_SAMPLING','0')=='1'
+    if common and (mode!='sustained_risk' or clock!='planned' or jitter!=0 or precision!='continuous' or interval not in (5,10,15) or (steps-1)*interval%30):
+        raise ValueError('Invalid common sampling design')
+    plan=schedule(users,steps,interval,jitter,seed,offsets,common)
     disorder=float(os.environ.get('REVISION_DISORDER_SEC','0'))
     grace=int(os.environ.get('REVISION_GRACE_SEC','5'))
     window_size_ms=1000*int(os.environ.get('REVISION_WINDOW_SIZE_SEC','25'))
@@ -131,9 +156,12 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
                 'enable.idempotence':True,'message.timeout.ms':12000,'linger.ms':0})
     counts=defaultdict(int); hashes=defaultdict(str); previous=defaultdict(lambda:None)
     last_time={}; last_scenario={}; onset={}; rngs={i:random.Random(stable_seed('user_'+str(i+1),behavior_seed)) for i in range(users)}
-    trajectories={}
+    trajectories={}; latent={}; sampled_onsets={}
     for i in range(users):
-        if mode=='sustained_risk':
+        if common:
+            latent[i]=sustained_plan(int((steps-1)*interval/10)+1,rngs[i],generators)
+            trajectories[i],sampled_onsets[i]=sample_latent(latent[i],interval)
+        elif mode=='sustained_risk':
             trajectories[i]=sustained_plan(steps,rngs[i],generators)
         elif mode=='coverage':
             trajectories[i]=[coverage_state(i%9,step) for step in range(steps)]
@@ -144,9 +172,14 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
     logical_onsets={}
     for t,i,step in plan:
         scenario=trajectories[i][step][0]
-        if step==0 or trajectories[i][step-1][0]!=scenario:logical_onsets[i,step]=round(t*1000)
+        if common:logical_onsets[i,step]=round((t-step*interval+sampled_onsets[i][step])*1000)
+        elif step==0 or trajectories[i][step-1][0]!=scenario:logical_onsets[i,step]=round(t*1000)
         else:logical_onsets[i,step]=logical_onsets[i,step-1]
-    report['latent_trajectory_sha256']=fingerprint(trajectories)
+    report['latent_trajectory_sha256']=fingerprint(latent if common else trajectories)
+    if common:
+        report['common_sampling']=True
+        report['latent_knots']=latent
+        report['latent_horizon_sec']=(steps-1)*interval
     report['planned_schedule_sha256']=fingerprint(plan)
     start=time.monotonic(); epoch=time.time_ns()//1_000_000
     if clock=='planned':
@@ -169,6 +202,7 @@ def run_source(make_event, mixed_risk_state, stable_seed, generators):
             user='user_'+str(i+1)
             scenario,state=trajectories[i][step]
             e=make_event(user,state,scenario,step,precision=precision)
+            if common: e['logical_minutes_per_step']=5*interval/10
             if clock=='planned': e['timestamp']=epoch+round(delay*1000)
             ts=e['timestamp']
             if not disorder and ts<=last_time.get(user,-1): raise RuntimeError('Non-increasing source event time')

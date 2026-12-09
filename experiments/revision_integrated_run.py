@@ -62,6 +62,7 @@ def configs(a,tag,work,topics):
                           MAX_LLM_REQUESTS_PER_SEC=str(a.full_rate),MAX_FAST_LLM_REQUESTS_PER_SEC=str(a.fast_rate),
                           FORCE_ROUTE=a.force_route)
     c['source']['REVISION_SOURCE_CLOCK']=a.source_clock
+    c['source']['REVISION_COMMON_SAMPLING']='1' if getattr(a,'common_sampling',False) else '0'
     for role in ('source','upstream'):
         c[role].update(REVISION_DISORDER_SEC=str(getattr(a,'disorder_sec',0)),REVISION_GRACE_SEC=str(getattr(a,'grace_sec',5)))
     holdback=getattr(a,'release_holdback_sec',None)
@@ -167,6 +168,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--execute',action='store_true'); ap.add_argument('--bootstrap',default='localhost:9092'); ap.add_argument('--ksql-url',default='http://localhost:8088')
     ap.add_argument('--mode',choices=('coverage','mixed_risk','sustained_risk'),default='coverage');ap.add_argument('--users',type=int,default=9)
+    ap.add_argument('--common-sampling',action='store_true',help='Sample a common 10-second latent trajectory at fixed wall-time intervals')
     ap.add_argument('--steps',type=int,default=12);ap.add_argument('--interval',type=float,default=5.0);ap.add_argument('--jitter',type=float,default=0.1)
     ap.add_argument('--publication-policy',choices=('all_matched_windows','state_change_ttl'),default='all_matched_windows');
     ap.add_argument('--disorder-sec',type=float,default=0);ap.add_argument('--grace-sec',type=int,choices=(5,20,35,65),default=5)
@@ -201,7 +203,9 @@ def main():
     if not 0<=a.disorder_sec<=60 or a.disorder_sec>a.grace_sec or (a.disorder_sec and a.source_clock!='planned'):ap.error('Require planned clock and grace >= disorder bound')
     if a.release_holdback_sec is not None and (a.release_holdback_sec>a.grace_sec or a.source_clock!='planned'):ap.error('Release holdback requires planned clock and <= CEP grace')
     if a.trajectory_mode!='raw' and (a.trajectory_delta,a.trajectory_max_gap_sec)!=(2.,15):ap.error('Non-default trajectory parameters require raw mode')
-    plan=schedule(a.users,a.steps,a.interval,a.jitter,a.seed,not a.synchronized)
+    if a.common_sampling and (a.mode!='sustained_risk' or a.source_clock!='planned' or a.jitter!=0 or a.precision!='continuous' or a.interval not in (5,10,15) or (a.steps-1)*a.interval%30):
+        ap.error('Invalid common sampling design')
+    plan=schedule(a.users,a.steps,a.interval,a.jitter,a.seed,not a.synchronized,a.common_sampling)
     hashes={p:sha(ROOT/p) for p in sorted(set(PATHS.values())|set(SUPPORT))}
     for p in hashes:
         if p.endswith('.py'): compile((ROOT/p).read_bytes(),p,'exec')
