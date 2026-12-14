@@ -19,6 +19,7 @@ class Policy:
     denial: str = 'drop'
     max_wait_sec: float = 3.0
     evidence_weight: float | None = None
+    reservation_ratio: float = 0.0
 
     def __post_init__(self):
         if self.name not in POLICIES or self.routing not in ROUTING_MODES or self.rate_mode not in RATE_MODES or self.denial not in DENIAL_MODES:
@@ -27,13 +28,18 @@ class Policy:
             raise ValueError('Invalid bounded wait')
         if self.evidence_weight is not None and (not math.isfinite(self.evidence_weight) or not 0 <= self.evidence_weight <= 2):
             raise ValueError('Evidence multiplier must be in [0,2]')
+        if not math.isfinite(self.reservation_ratio) or not 0 <= self.reservation_ratio < 1:
+            raise ValueError('Reservation ratio must be in [0,1)')
+        if self.reservation_ratio and self.rate_mode != 'token_bucket':
+            raise ValueError('Reservation requires token_bucket')
 
     @classmethod
     def from_env(cls, env):
         weight = env.get('REVISION_EVIDENCE_WEIGHT', '')
         return cls(env.get('REVISION_SCHEDULER_POLICY','hybrid'), env.get('REVISION_ROUTING','dynamic'),
                    env.get('REVISION_RATE_MODE','rolling'), env.get('REVISION_DENIAL','drop'),
-                   float(env.get('REVISION_MAX_WAIT_SEC','3')), float(weight) if weight else None)
+                   float(env.get('REVISION_MAX_WAIT_SEC','3')), float(weight) if weight else None,
+                   float(env.get('REVISION_RESERVATION_RATIO','0')))
 
     @property
     def coalesces(self):
@@ -78,29 +84,43 @@ class TokenBucket:
     """Capacity=rate; continuous refill; starts full; one token per ACKed request.
     Called serially by the single scheduler thread. Clock is monotonic.
     """
-    def __init__(self, rate, clock=time.monotonic):
+    def __init__(self, rate, clock=time.monotonic, reservation_ratio=0.0):
         if not math.isfinite(rate) or rate < 1:
             raise ValueError('Token-bucket rate must be finite and at least one')
+        if (not math.isfinite(reservation_ratio) or not 0 <= reservation_ratio < 1
+                or rate * (1 - reservation_ratio) < 1):
+            raise ValueError('Reservation must leave capacity for one shared request')
         self.rate = rate
+        self.reservation_ratio = float(reservation_ratio)
+        self.protected_floor = rate * self.reservation_ratio
         self.clock = clock
         self.tokens = float(rate)
         self.last = clock()
 
-    def available(self):
+    def required_tokens(self, severity=None):
+        return 1.0 if str(severity).upper() == 'VERY_HIGH' else 1.0 + self.protected_floor
+
+    def available(self, severity=None):
         now = self.clock()
         if now < self.last: raise ValueError('Non-monotonic rate clock')
         self.tokens = min(self.rate, self.tokens + (now-self.last)*self.rate)
         self.last = now
-        return self.tokens >= 1.0
+        return self.tokens >= self.required_tokens(severity)
 
-    def append(self, _timestamp):
-        if not self.available(): raise RuntimeError('Token consumed without capacity')
+    def snapshot(self, severity, eligible):
+        """Record the just-evaluated token state without another clock read."""
+        return dict(tokens=self.tokens, capacity=self.rate, floor=self.protected_floor,
+                    required=self.required_tokens(severity), eligible=bool(eligible),
+                    blocked_by_reservation=bool(self.tokens >= 1.0 and not eligible))
+
+    def append(self, _timestamp, severity=None):
+        if not self.available(severity): raise RuntimeError('Token consumed without capacity')
         self.tokens -= 1.0
 
 
-def budget(mode, rate):
+def budget(mode, rate, reservation_ratio=0.0):
     if not math.isfinite(rate) or rate < 1:
         raise ValueError('Rate must be finite and at least one')
-    if mode=='token_bucket': return TokenBucket(rate)
-    if mode=='rolling': return deque()
+    if mode=='token_bucket': return TokenBucket(rate, reservation_ratio=reservation_ratio)
+    if mode=='rolling' and reservation_ratio == 0: return deque()
     raise ValueError('Unknown rate mode')

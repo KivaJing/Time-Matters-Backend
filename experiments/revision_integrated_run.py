@@ -57,6 +57,7 @@ def configs(a,tag,work,topics):
     }
     c['scheduler'].update(REVISION_SCHEDULER_POLICY=a.policy,REVISION_ROUTING=a.routing,
                           REVISION_RATE_MODE=a.rate_mode,REVISION_DENIAL=a.denial,
+                          REVISION_RESERVATION_RATIO=str(getattr(a,'reservation_ratio',0.0)),
                           REVISION_MAX_WAIT_SEC=str(a.max_wait_sec),
                           REVISION_EVIDENCE_WEIGHT='' if a.evidence_weight is None else str(a.evidence_weight),
                           MAX_LLM_REQUESTS_PER_SEC=str(a.full_rate),MAX_FAST_LLM_REQUESTS_PER_SEC=str(a.fast_rate),
@@ -185,6 +186,7 @@ def main():
     ap.add_argument('--policy',choices=POLICIES,default='hybrid');ap.add_argument('--routing',choices=ROUTING_MODES,default='dynamic')
     ap.add_argument('--rate-mode',choices=RATE_MODES,default='rolling');ap.add_argument('--denial',choices=DENIAL_MODES,default='drop')
     ap.add_argument('--full-rate',type=int,default=3);ap.add_argument('--fast-rate',type=int,default=4)
+    ap.add_argument('--reservation-ratio',type=float,default=0.0,help='Protected token floor fraction for VERY_HIGH')
     ap.add_argument('--max-wait-sec',type=float,default=3);ap.add_argument('--evidence-weight',type=float)
     ap.add_argument('--force-route',choices=('','rule_based','fast_llm','llm'),default='')
     ap.add_argument('--source-clock',choices=('emission','planned'),default='emission')
@@ -194,7 +196,8 @@ def main():
     ap.add_argument('--resource-interval',type=float,default=5)
     ap.add_argument('--skip-external-resources',action='store_true',help='Record explicit missing external resource scope; not for final resource comparisons')
     a=ap.parse_args()
-    Policy(a.policy,a.routing,a.rate_mode,a.denial,a.max_wait_sec,a.evidence_weight)
+    Policy(a.policy,a.routing,a.rate_mode,a.denial,a.max_wait_sec,a.evidence_weight,a.reservation_ratio)
+    if min(a.full_rate,a.fast_rate)*(1-a.reservation_ratio)<1:ap.error('Reservation must leave capacity for one shared request')
     if not 1<=a.full_rate<=100 or not 1<=a.fast_rate<=100 or not 0<=a.warmup<=3:ap.error('Invalid rate/warmup')
     if not __debug__: ap.error('Verification requires assertions enabled')
     if a.mode=='coverage' and a.users%9!=0: ap.error('coverage requires a multiple of 9 users')
@@ -212,7 +215,7 @@ def main():
     cfg=json.loads((ROOT/'ksqldb/ksql_config.json').read_text());build_revision_sql(cfg,'rev_'+'0'*12,a.precision,a.grace_sec,a.window_size_sec,a.window_advance_sec)
     print('PLAN: actual source -> Kafka/ksqlDB -> confirmed rule engine -> real scheduler/fast/full/intervention; isolated topics',flush=True)
     print('WORKLOAD',json.dumps(dict(mode=a.mode,users=a.users,steps=a.steps,raw=len(plan),planned_span_sec=round(plan[-1][0],3),seed=a.seed)),flush=True)
-    print('POLICY',json.dumps(dict(policy=a.policy,routing=a.routing,rate_mode=a.rate_mode,denial=a.denial,full_rate=a.full_rate,fast_rate=a.fast_rate,evidence_weight=a.evidence_weight,source_clock=a.source_clock,warmup=a.warmup)),flush=True)
+    print('POLICY',json.dumps(dict(policy=a.policy,routing=a.routing,rate_mode=a.rate_mode,denial=a.denial,full_rate=a.full_rate,fast_rate=a.fast_rate,reservation_ratio=a.reservation_ratio,evidence_weight=a.evidence_weight,source_clock=a.source_clock,warmup=a.warmup)),flush=True)
     if not a.execute:return
     from kafka import KafkaConsumer, TopicPartition
     from kafka.admin import KafkaAdminClient, NewTopic

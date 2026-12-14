@@ -127,4 +127,57 @@ class Tests(unittest.TestCase):
         for args in [{'name':'wrong'},{'max_wait_sec':0},{'evidence_weight':2.1},{'rate_mode':'wrong'}]:
             with self.assertRaises(ValueError):Policy(**args)
 
+    def test_reservation_floor_refill_and_zero_equivalence(self):
+        now=[0.0]
+        for rate in (3,4):
+            legacy=TokenBucket(rate,lambda:now[0])
+            zero=TokenBucket(rate,lambda:now[0],reservation_ratio=0)
+            for i in range(100):
+                now[0]+=(i%7)*.037
+                severity=('HIGH','VERY_HIGH','MEDIUM')[i%3]
+                self.assertEqual(legacy.available(),zero.available(severity))
+                if legacy.available():
+                    legacy.append(0);zero.append(0,severity)
+                self.assertEqual(legacy.tokens,zero.tokens)
+            for ratio in (.25,.5):
+                now[0]=0.;b=TokenBucket(rate,lambda:now[0],reservation_ratio=ratio)
+                floor=rate*ratio; ordinary=0
+                while b.available('HIGH'):
+                    b.append(0,'HIGH');ordinary+=1
+                self.assertGreaterEqual(b.tokens,floor)
+                self.assertEqual(ordinary,int(rate-floor))
+                self.assertEqual(b.available('MEDIUM'),False)
+                if b.tokens>=1:
+                    self.assertTrue(b.available('VERY_HIGH'));before=b.tokens
+                    with self.assertRaises(RuntimeError):b.append(0,'HIGH')
+                    b.append(0,'VERY_HIGH');self.assertEqual(b.tokens,before-1)
+                now[0]=100.;self.assertTrue(b.available('HIGH'));self.assertEqual(b.tokens,rate)
+                used=0
+                while b.available('VERY_HIGH'):b.append(0,'VERY_HIGH');used+=1
+                self.assertEqual(used,rate);self.assertEqual(b.tokens,0.)
+        for ratio in (-.1,1.,float('nan'),float('inf')):
+            with self.assertRaises(ValueError):Policy(rate_mode='token_bucket',reservation_ratio=ratio)
+        with self.assertRaises(ValueError):Policy(rate_mode='rolling',reservation_ratio=.25)
+        with self.assertRaises(ValueError):TokenBucket(1,reservation_ratio=.25)
+        self.assertEqual(Policy.from_env({'REVISION_RATE_MODE':'token_bucket','REVISION_RESERVATION_RATIO':'.5'}).reservation_ratio,.5)
+
+    def test_reservation_real_dispatch_fallback_and_audit(self):
+        m=self.service(Policy('hybrid','fixed','token_bucket','fallback',reservation_ratio=.25))
+        full=TokenBucket(3,lambda:0,reservation_ratio=.25)
+        fast=TokenBucket(4,lambda:0,reservation_ratio=.25)
+        full.append(0,'VERY_HIGH');full.append(0,'VERY_HIGH')
+        p,a,_,_=self.flush(m,[pending_entry('high','HIGH',0,semantic_type='COMBINED_RELAPSE_RISK')],full=full,fast=fast)
+        self.assertFalse(p);self.assertEqual(a[0]['outcome'],'DISPATCHED')
+        self.assertEqual(a[0]['selected_route'],'fast_llm')
+        self.assertTrue(a[0]['reservation_admission']['llm']['blocked_by_reservation'])
+        self.assertTrue(a[0]['reservation_dispatch']['eligible'])
+        self.assertEqual(full.tokens,1);self.assertEqual(fast.tokens,3)
+        p,a,_,_=self.flush(m,[pending_entry('vh','VERY_HIGH',1,semantic_type='COMBINED_RELAPSE_RISK')],full=full,fast=fast)
+        self.assertFalse(p);self.assertEqual(a[0]['selected_route'],'llm')
+        self.assertEqual(full.tokens,0);self.assertEqual(fast.tokens,3)
+        fast.append(0,'VERY_HIGH');fast.append(0,'VERY_HIGH')
+        p,a,_,_=self.flush(m,[pending_entry('vh-fallback','VERY_HIGH',2,semantic_type='COMBINED_RELAPSE_RISK')],full=full,fast=fast)
+        self.assertFalse(p);self.assertEqual(a[0]['selected_route'],'fast_llm')
+        self.assertTrue(a[0]['reservation_dispatch']['eligible']);self.assertEqual(fast.tokens,0)
+
 if __name__=='__main__':unittest.main(verbosity=2)

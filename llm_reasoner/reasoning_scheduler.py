@@ -28,6 +28,10 @@ def audit(producer, entry, outcome, **extra):
               'audit_ts_ms': int(time.time()*1000),
               'scheduler_policy': POLICY.name, 'routing_mode': POLICY.routing,
               'rate_mode': POLICY.rate_mode, 'denial_mode': POLICY.denial,
+              'reservation_ratio': POLICY.reservation_ratio,
+              'reservation_severity': e.get('severity'),
+              'reservation_admission': entry.get('reservation_admission'),
+              'reservation_dispatch': entry.get('reservation_dispatch'),
               'scheduler_arrival_ms': entry.get('arrival_epoch_ms'),
               'scheduler_residence_ms': round(max(0, time.monotonic()-entry['arrived_mono'])*1000,3) if 'arrived_mono' in entry else None,
               'scheduler_queue_wait_ms': entry.get('queue_wait_ms'),
@@ -199,12 +203,12 @@ def user_in_cooldown(user_id: str, last_enqueued_by_user: Dict[str, float]) -> b
 
     return (time.time() - last_ts) < USER_COOLDOWN_SEC
 
-def admission_allowed(recent_enqueues: deque, max_rate_per_sec: float) -> bool:
+def admission_allowed(recent_enqueues: deque, max_rate_per_sec: float, severity=None) -> bool:
     if DISABLE_LOAD_CONTROL:
         return True
 
     if isinstance(recent_enqueues, TokenBucket):
-        return recent_enqueues.available()
+        return recent_enqueues.available(severity)
     now = time.time()
     while recent_enqueues and (now - recent_enqueues[0]) > 1.0:
         recent_enqueues.popleft()
@@ -627,7 +631,11 @@ def _send_to_route(
         return
 
     if route == "llm":
-        if not admission_allowed(recent_llm_enqueues, MAX_LLM_REQUESTS_PER_SEC):
+        severity = semantic_event.get('severity')
+        eligible = admission_allowed(recent_llm_enqueues, MAX_LLM_REQUESTS_PER_SEC, severity)
+        if isinstance(recent_llm_enqueues, TokenBucket):
+            entry['reservation_dispatch'] = dict(route='llm', **recent_llm_enqueues.snapshot(severity, eligible))
+        if not eligible:
             dropped_event = build_dropped_event(
                 semantic_event,
                 reason="global_rate_limit",
@@ -646,7 +654,10 @@ def _send_to_route(
 
         now = time.time()
         last_enqueued_by_user[user_id] = now
-        recent_llm_enqueues.append(now)
+        if isinstance(recent_llm_enqueues, TokenBucket):
+            recent_llm_enqueues.append(now, severity)
+        else:
+            recent_llm_enqueues.append(now)
 
         tracker.mark_done(entry["topic"], entry["partition"], entry["offset"])
         tracker.commit_contiguous()
@@ -660,7 +671,11 @@ def _send_to_route(
         return
 
     if route == "fast_llm":
-        if not admission_allowed(recent_fast_llm_enqueues, MAX_FAST_LLM_REQUESTS_PER_SEC):
+        severity = semantic_event.get('severity')
+        eligible = admission_allowed(recent_fast_llm_enqueues, MAX_FAST_LLM_REQUESTS_PER_SEC, severity)
+        if isinstance(recent_fast_llm_enqueues, TokenBucket):
+            entry['reservation_dispatch'] = dict(route='fast_llm', **recent_fast_llm_enqueues.snapshot(severity, eligible))
+        if not eligible:
             dropped_event = build_dropped_event(
                 semantic_event,
                 reason="fast_global_rate_limit",
@@ -679,7 +694,10 @@ def _send_to_route(
 
         now = time.time()
         last_enqueued_by_user[user_id] = now
-        recent_fast_llm_enqueues.append(now)
+        if isinstance(recent_fast_llm_enqueues, TokenBucket):
+            recent_fast_llm_enqueues.append(now, severity)
+        else:
+            recent_fast_llm_enqueues.append(now)
 
         tracker.mark_done(entry["topic"], entry["partition"], entry["offset"])
         tracker.commit_contiguous()
@@ -740,8 +758,14 @@ def flush_ready_coalesced(
 
     for score, route, key, entry in scored:
         # Budget is evaluated immediately before dispatch, after previous ACKs.
-        full_ok = admission_allowed(recent_llm_enqueues, MAX_LLM_REQUESTS_PER_SEC)
-        fast_ok = admission_allowed(recent_fast_llm_enqueues, MAX_FAST_LLM_REQUESTS_PER_SEC)
+        severity = entry['semantic_event'].get('severity')
+        full_ok = admission_allowed(recent_llm_enqueues, MAX_LLM_REQUESTS_PER_SEC, severity)
+        fast_ok = admission_allowed(recent_fast_llm_enqueues, MAX_FAST_LLM_REQUESTS_PER_SEC, severity)
+        if isinstance(recent_llm_enqueues, TokenBucket) and isinstance(recent_fast_llm_enqueues, TokenBucket):
+            entry['reservation_admission'] = {
+                'llm': recent_llm_enqueues.snapshot(severity, full_ok),
+                'fast_llm': recent_fast_llm_enqueues.snapshot(severity, fast_ok),
+            }
         selected, disposition, reason = POLICY.resolve(route, entry['semantic_event'].get('severity'), full_ok, fast_ok, time.monotonic()-entry['arrived_mono'])
         if disposition=='wait':
             entry['deferred_checks']=entry.get('deferred_checks',0)+1
@@ -813,8 +837,8 @@ def main():
     tracker = CommitTracker(consumer)
     pending_coalesce: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     last_enqueued_by_user: Dict[str, float] = {}
-    recent_llm_enqueues = budget(POLICY.rate_mode, MAX_LLM_REQUESTS_PER_SEC)
-    recent_fast_llm_enqueues = budget(POLICY.rate_mode, MAX_FAST_LLM_REQUESTS_PER_SEC)
+    recent_llm_enqueues = budget(POLICY.rate_mode, MAX_LLM_REQUESTS_PER_SEC, POLICY.reservation_ratio)
+    recent_fast_llm_enqueues = budget(POLICY.rate_mode, MAX_FAST_LLM_REQUESTS_PER_SEC, POLICY.reservation_ratio)
 
     queue_metrics_interval_sec = float(
         os.getenv("QUEUE_METRICS_INTERVAL_SEC", "1.0")
