@@ -313,3 +313,11 @@ See `LICENSE`.
 Citation information will be added after publication.
 
 For pre-publication reproducibility, cite the fixed GitHub release together with the accompanying manuscript.
+
+## Version 2.1 — Score-to-Route Sensitivity
+
+Version 2.1 adds the T05 offline paired routing
+sensitivity experiment without changing the backend
+implementation.
+
+See [T05 reproducibility documentation](docs/T05_REPRODUCIBILITY.md).
